@@ -1,0 +1,63 @@
+namespace blood_fastify
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+pub struct Reply {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub sent: bool
+}
+
+pub fn reply_text(status: u16, text: str) -> Reply {
+    Reply {
+        status: status,
+        headers: [],
+        body: std.bytes.of_str(text),
+        sent: false
+    }
+}
+
+pub fn send_reply(mut reply: Reply) -> bool {
+    if reply.sent {
+        return false
+    }
+    reply.sent = true
+    true
+}
+
+test "reply_text initializes reply" {
+    let reply = reply_text(201, "created")
+    assert reply.status == 201
+    assert reply.body == std.bytes.of_str("created")
+    assert !reply.sent
+}
+
+test "send_reply marks reply sent and rejects a second send" {
+    let reply = Reply { status: 200, headers: [], body: [], sent: false }
+    assert send_reply(mut reply)
+    assert reply.sent
+    assert !send_reply(mut reply)
+}
+
+priv fn handler_probe(request: Request, reply: Reply) -> Reply {
+    reply.clone()
+}
+
+test "handler accepts a non-capturing function value" {
+    let request = Request { method: "GET", path: "/", headers: [], body: [] }
+    let reply = Reply { status: 200, headers: [], body: [], sent: false }
+    let handler: fn(Request, Reply) -> Reply = handler_probe
+    let result = handler(request, reply)
+    assert result.status == 200
+}
