@@ -1,36 +1,10 @@
 namespace blood_fastify
 
-pub struct PluginHooks {
-    pub on_request: Vec<fn(Request, Reply) -> Reply>,
-    pub pre_parsing: Vec<fn(Request, Reply) -> Reply>,
-    pub pre_validation: Vec<fn(Request, Reply) -> Reply>,
-    pub validation: Vec<fn(Request, Reply) -> Reply>,
-    pub pre_handler: Vec<fn(Request, Reply) -> Reply>,
-    pub pre_serialization: Vec<fn(Request, Reply) -> Reply>,
-    pub on_error: Vec<fn(Request, Reply) -> Reply>,
-    pub on_send: Vec<fn(Request, Reply) -> Reply>,
-    pub on_response: Vec<fn(Request, Reply) -> Reply>,
-}
-
 pub struct Plugin {
     pub prefix: str,
     pub routes: Vec<Route>,
     pub hooks: PluginHooks,
     pub children: Vec<Plugin>,
-}
-
-priv fn plugin_hooks_new() -> PluginHooks {
-    PluginHooks {
-        on_request: [],
-        pre_parsing: [],
-        pre_validation: [],
-        validation: [],
-        pre_handler: [],
-        pre_serialization: [],
-        on_error: [],
-        on_send: [],
-        on_response: [],
-    }
 }
 
 pub fn plugin_new() -> Plugin {
@@ -43,7 +17,13 @@ pub fn plugin_with_prefix(prefix: str) -> Plugin {
     plugin
 }
 
+/// Add a route with an empty route-level hook set.
 pub fn plugin_add_route(mut plugin: Plugin, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict } {
+    plugin_add_route_with_hooks(mut plugin, method, path, handler, plugin_hooks_new())?
+}
+
+/// Add a route whose hooks run after the plugin scope hooks.
+pub fn plugin_add_route_with_hooks(mut plugin: Plugin, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict } {
     for route in plugin.routes {
         if route.method == method && route.path == path {
             fail RouteConflict {}
@@ -53,6 +33,7 @@ pub fn plugin_add_route(mut plugin: Plugin, method: str, path: str, handler: fn(
         method: method.clone(),
         path: path.clone(),
         handler: handler,
+        hooks: hooks.clone(),
     })
 }
 
@@ -81,6 +62,12 @@ priv fn plugin_test_root_hook(request: Request, reply: Reply) -> Reply {
 priv fn plugin_test_child_hook(request: Request, reply: Reply) -> Reply {
     let result = reply.clone()
     result.body.push(3)
+    result
+}
+
+priv fn plugin_test_route_hook(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(5)
     result
 }
 
@@ -153,4 +140,28 @@ test "duplicate routes conflict across plugin scopes" {
         RouteConflict { .. } => true
     }
     assert conflict
+}
+
+test "route hooks run after plugin scope hooks" {
+    let app = app_new()
+    let route_plugin = plugin_new()
+    route_plugin.hooks.on_request.push(plugin_test_root_hook)
+    let hooks = plugin_hooks_new()
+    hooks.on_request.push(plugin_test_route_hook)
+    plugin_add_route_with_hooks(mut route_plugin, "GET", "/hooked", plugin_test_handler, hooks)?
+    app_register_plugin(mut app, "", route_plugin)?
+    let result = app_dispatch(app, plugin_test_request("/hooked"))
+    assert result.body == [2, 5, 4]
+    assert result.sent
+}
+
+test "application hooks added after plugin registration are not retroactive" {
+    let app = app_new()
+    let child = plugin_with_prefix("/child")
+    plugin_add_route(mut child, "GET", "/route", plugin_test_handler)?
+    app_register_plugin(mut app, "", child)?
+    app.lifecycle.on_request.push(plugin_test_parent_hook)
+    let result = app_dispatch(app, plugin_test_request("/child/route"))
+    assert result.body == [4]
+    assert result.sent
 }

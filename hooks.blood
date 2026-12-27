@@ -1,5 +1,31 @@
 namespace blood_fastify
 
+pub struct PluginHooks {
+    pub on_request: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_parsing: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_validation: Vec<fn(Request, Reply) -> Reply>,
+    pub validation: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_handler: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_serialization: Vec<fn(Request, Reply) -> Reply>,
+    pub on_error: Vec<fn(Request, Reply) -> Reply>,
+    pub on_send: Vec<fn(Request, Reply) -> Reply>,
+    pub on_response: Vec<fn(Request, Reply) -> Reply>,
+}
+
+pub fn plugin_hooks_new() -> PluginHooks {
+    PluginHooks {
+        on_request: [],
+        pre_parsing: [],
+        pre_validation: [],
+        validation: [],
+        pre_handler: [],
+        pre_serialization: [],
+        on_error: [],
+        on_send: [],
+        on_response: [],
+    }
+}
+
 pub struct Lifecycle {
     pub on_request: Vec<fn(Request, Reply) -> Reply>,
     pub pre_parsing: Vec<fn(Request, Reply) -> Reply>,
@@ -25,7 +51,10 @@ priv fn run_stage(
         if (stop_on_send && current.sent) || (stop_on_error && current.status >= 500) {
             break
         }
+        let was_sent = current.sent
         current = hook(request, current).clone()
+        // A replacement reply cannot undo an earlier visible send.
+        current.sent = current.sent || was_sent
     }
     current.clone()
 }
@@ -40,11 +69,7 @@ priv fn finish_error(
     reply: Reply,
     run_on_send: bool
 ) -> Reply {
-    let was_sent = reply.sent
     let current = run_stage(lifecycle.on_error, request, reply, false, false).clone()
-    if was_sent {
-        current.sent = true
-    }
     if current.sent {
         return run_response(lifecycle, request, current)
     }
@@ -97,7 +122,9 @@ pub fn run_lifecycle(lifecycle: Lifecycle, request: Request, reply: Reply) -> Re
     if current.sent {
         return run_response(lifecycle, request, current)
     }
+    let was_sent = current.sent
     current = handler(request, current).clone()
+    current.sent = current.sent || was_sent
     if current.status >= 500 {
         return finish_error(lifecycle, request, current, true)
     }
@@ -307,6 +334,26 @@ test "onSend failure replacement does not send again" {
     let lifecycle = lifecycle_for_test(mark_handler)
     lifecycle.on_send.push(send_error_early)
     lifecycle.on_error.push(replace_error_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [20, 9]
+    assert result.sent
+}
+
+test "intermediate onError send survives a later unsent replacement" {
+    let lifecycle = lifecycle_for_test(fail_handler)
+    lifecycle.on_error.push(send_error_early)
+    lifecycle.on_error.push(replace_error_probe)
+    lifecycle.on_send.push(on_send_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [20, 9]
+    assert result.sent
+}
+
+test "onResponse replacement cannot clear sent state" {
+    let lifecycle = lifecycle_for_test(mark_handler)
+    lifecycle.on_response.push(replace_error_probe)
     lifecycle.on_response.push(on_response_probe)
     let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
     assert result.body == [20, 9]

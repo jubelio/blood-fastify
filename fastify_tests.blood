@@ -211,6 +211,19 @@ test "fastify onError handles a handler failure" {
     assert result.sent
 }
 
+test "fastify route hooks handle a handler failure" {
+    let app = app_new()
+    let route_plugin = plugin_new()
+    let hooks = plugin_hooks_new()
+    hooks.on_error.push(fastify_error_mark)
+    plugin_add_route_with_hooks(mut route_plugin, "GET", "/", fastify_failure_handler, hooks)?
+    app_register_plugin(mut app, "", route_plugin)?
+    let result = app_dispatch(app, fastify_get("/"))
+    assert result.status == 500
+    assert result.body == [6, 10]
+    assert result.sent
+}
+
 // Upstream: test/route-prefix.test.js — "Prefix options should add a prefix
 // for all the routes inside a register / 1".
 test "fastify plugin prefixes compose through nested scopes" {

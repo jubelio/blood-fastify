@@ -26,10 +26,22 @@ priv layer TransportHttpApp(move app: App, move method: http.Method, move path: 
     }
 }
 
+priv fn transport_complete(reply: Reply) -> Reply {
+    let result = reply.clone()
+    if !result.sent {
+        let _ = send_reply(mut result)
+    }
+    result
+}
+
 pub fn dispatch_loopback(app: App, request: Request) -> Reply {
     let method = match http.derive.method_named(request.method) {
         .Some(value) => value,
-        .None => return reply_text(404, "not found"),
+        .None => {
+            // Unknown HTTP methods use the not-found lifecycle and its hooks.
+            let reply = app_dispatch_not_found(app, request)
+            return transport_complete(reply)
+        }
     }
     let url = "http://local${request.path}"
     let outgoing = http.ClientRequest.new(method, url).with_bytes_body(request.body.clone())
@@ -45,7 +57,7 @@ pub fn dispatch_loopback(app: App, request: Request) -> Reply {
         } catch {
             err => {
                 let _ = err
-                reply_text(500, "loopback transport failed")
+                transport_complete(reply_text(500, "loopback transport failed"))
             }
         }
     }
@@ -54,6 +66,12 @@ pub fn dispatch_loopback(app: App, request: Request) -> Reply {
 priv fn transport_echo_handler(request: Request, reply: Reply) -> Reply {
     let result = reply.clone()
     result.body = request.body.clone()
+    result
+}
+
+priv fn transport_on_send_mark(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(6)
     result
 }
 
@@ -71,9 +89,11 @@ test "loopback dispatch preserves the raw request body" {
     assert result.body == payload
 }
 
-test "loopback dispatch rejects unknown methods without invoking GET routes" {
+test "loopback unknown methods use the not-found lifecycle without route fallback" {
     let app = app_new()
+    app.lifecycle.on_send.push(transport_on_send_mark)
     app_register_route(mut app, "GET", "/echo", transport_echo_handler)?
+    app_register_route(mut app, "UNKNOWN", "/echo", transport_echo_handler)?
     let request = Request {
         method: "UNKNOWN",
         path: "/echo",
@@ -81,6 +101,9 @@ test "loopback dispatch rejects unknown methods without invoking GET routes" {
         body: [65u8],
     }
     let result = dispatch_loopback(app, request)
+    let expected = std.bytes.of_str("not found")
+    expected.push(6)
     assert result.status == 404
-    assert result.body == std.bytes.of_str("not found")
+    assert result.body == expected
+    assert result.sent
 }

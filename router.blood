@@ -7,6 +7,7 @@ pub struct Route {
     pub method: str
     pub path: str
     pub handler: fn(Request, Reply) -> Reply
+    pub hooks: PluginHooks
 }
 
 pub struct Router {
@@ -35,11 +36,35 @@ priv fn path_matches(pattern: str, path: str) -> bool {
     true
 }
 
+priv fn route_precedes(candidate: Route, current: Route) -> bool {
+    let candidate_segments = candidate.path.split("/")
+    let current_segments = current.path.split("/")
+    if candidate_segments.len() != current_segments.len() {
+        return false
+    }
+    for i in 0..candidate_segments.len() {
+        let candidate_parameter = parameter_segment(candidate_segments[i])
+        let current_parameter = parameter_segment(current_segments[i])
+        if candidate_parameter != current_parameter {
+            return !candidate_parameter
+        }
+    }
+    match std.text.cmp(candidate.path, current.path) {
+        .Less => true,
+        .Equal => false,
+        .Greater => false,
+    }
+}
+
 pub fn router_new() -> Router {
     Router { routes: [] }
 }
 
 pub fn router_add(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict } {
+    router_add_with_hooks(mut r, method, path, handler, plugin_hooks_new())?
+}
+
+pub fn router_add_with_hooks(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict } {
     for route in r.routes {
         if route.method == method && route.path == path {
             fail RouteConflict {}
@@ -49,16 +74,29 @@ pub fn router_add(mut r: Router, method: str, path: str, handler: fn(Request, Re
         method: method.clone(),
         path: path.clone(),
         handler: handler,
+        hooks: hooks.clone(),
     })
 }
 
 pub fn router_match(r: Router, method: str, path: str) -> Option<Route> {
-    for route in r.routes {
+    let found = false
+    let best = 0
+    for i in 0..r.routes.len() {
+        let route = r.routes[i]
         if route.method == method && path_matches(route.path, path) {
-            return .Some(route.clone())
+            if !found {
+                found = true
+                best = i
+            } else if route_precedes(route, r.routes[best]) {
+                best = i
+            }
         }
     }
-    .None
+    if found {
+        .Some(r.routes[best].clone())
+    } else {
+        .None
+    }
 }
 
 priv fn hello(request: Request, reply: Reply) -> Reply {
@@ -105,12 +143,20 @@ test "trailing slashes are significant" {
     assert !router_match(r, "GET", "/users/").is_some()
 }
 
-test "matches overlapping routes in registration order" {
-    let r = router_new()
-    router_add(mut r, "GET", "/users/{id}", hello)?
-    router_add(mut r, "GET", "/users/me", hello)?
-    assert match router_match(r, "GET", "/users/me") {
-        .Some(route) => route.path == "/users/{id}",
+test "static routes take precedence over parameters in either registration order" {
+    let parameter_first = router_new()
+    router_add(mut parameter_first, "GET", "/users/{id}", hello)?
+    router_add(mut parameter_first, "GET", "/users/me", hello)?
+    assert match router_match(parameter_first, "GET", "/users/me") {
+        .Some(route) => route.path == "/users/me",
+        .None => false,
+    }
+
+    let static_first = router_new()
+    router_add(mut static_first, "GET", "/users/me", hello)?
+    router_add(mut static_first, "GET", "/users/{id}", hello)?
+    assert match router_match(static_first, "GET", "/users/me") {
+        .Some(route) => route.path == "/users/me",
         .None => false,
     }
 }

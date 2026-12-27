@@ -4,6 +4,7 @@ priv struct AppRoute {
     method: str
     path: str
     lifecycle: Lifecycle
+    hooks: PluginHooks
 }
 
 pub struct App {
@@ -79,12 +80,13 @@ priv fn app_collect_routes(move plugin: Plugin, prefix: str, parent: Lifecycle) 
     let lifecycle = app_compose_hooks(parent, plugin.hooks)
     let result: Vec<AppRoute> = []
     for route in move plugin.routes {
-        let route_lifecycle = lifecycle.clone()
+        let route_lifecycle = app_compose_hooks(lifecycle, route.hooks)
         route_lifecycle.handler = route.handler
         result.push(AppRoute {
             method: route.method.clone(),
             path: app_join_path(full_prefix, route.path),
             lifecycle: route_lifecycle,
+            hooks: route.hooks.clone(),
         })
     }
     for child in move plugin.children {
@@ -96,17 +98,24 @@ priv fn app_collect_routes(move plugin: Plugin, prefix: str, parent: Lifecycle) 
     result
 }
 
+/// Register a route with the application's current hook snapshot.
 pub fn app_register_route(mut app: App, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict } {
+    app_register_route_with_hooks(mut app, method, path, handler, plugin_hooks_new())?
+}
+
+/// Register a route with hooks appended after the application hook snapshot.
+pub fn app_register_route_with_hooks(mut app: App, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict } {
     if app_has_route(app.routes, method, path) {
         fail RouteConflict {}
     }
-    let lifecycle = app.lifecycle.clone()
+    let lifecycle = app_compose_hooks(app.lifecycle, hooks)
     lifecycle.handler = handler
     let pending: Vec<AppRoute> = []
     pending.push(AppRoute {
         method: method.clone(),
         path: path.clone(),
         lifecycle: lifecycle,
+        hooks: hooks.clone(),
     })
     app_commit_routes(mut app, move pending)?
 }
@@ -134,7 +143,7 @@ priv fn app_commit_routes(mut app: App, move pending: Vec<AppRoute>) fails { Rou
     let validation = pending.clone()
     for route in move validation {
         let handler_view: view fn(Request, Reply) -> Reply = route.lifecycle.handler
-        router_add(mut candidate_router, route.method, route.path, handler_view)?
+        router_add_with_hooks(mut candidate_router, route.method, route.path, handler_view, route.hooks)?
     }
     let candidate_routes = app.routes.clone()
     for route in move pending {
@@ -144,6 +153,7 @@ priv fn app_commit_routes(mut app: App, move pending: Vec<AppRoute>) fails { Rou
     app.routes = candidate_routes
 }
 
+/// Register plugin routes using the current application and plugin hook snapshots.
 pub fn app_register_plugin(mut app: App, prefix: str, plugin: Plugin) fails { RouteConflict } {
     let owned_plugin = plugin.clone()
     let pending = app_collect_routes(move owned_plugin, prefix, app.lifecycle)
@@ -162,6 +172,12 @@ priv fn app_route_lifecycle(routes: Vec<AppRoute>, method: str, path: str) -> Op
     .None
 }
 
+priv fn app_dispatch_not_found(app: App, request: Request) -> Reply {
+    let lifecycle = app.lifecycle.clone()
+    lifecycle.handler = app_not_found
+    run_lifecycle(lifecycle, request, reply_text(200, ""))
+}
+
 pub fn app_dispatch(app: App, request: Request) -> Reply {
     let matched = router_match(app.router, request.method, request.path)
     match move matched {
@@ -173,17 +189,13 @@ pub fn app_dispatch(app: App, request: Request) -> Reply {
                     run_lifecycle(selected, request, reply_text(200, ""))
                 }
                 .None => {
-                    let lifecycle = app.lifecycle.clone()
+                    let lifecycle = app_compose_hooks(app.lifecycle, route.hooks)
                     lifecycle.handler = route.handler
                     run_lifecycle(lifecycle, request, reply_text(200, ""))
                 }
             }
         }
-        .None => {
-            let lifecycle = app.lifecycle.clone()
-            lifecycle.handler = app_not_found
-            run_lifecycle(lifecycle, request, reply_text(200, ""))
-        }
+        .None => app_dispatch_not_found(app, request),
     }
 }
 
@@ -196,6 +208,12 @@ priv fn app_test_handler(request: Request, reply: Reply) -> Reply {
 priv fn app_test_hook(request: Request, reply: Reply) -> Reply {
     let result = reply.clone()
     result.body.push(6)
+    result
+}
+
+priv fn app_test_route_hook(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(8)
     result
 }
 
@@ -253,4 +271,24 @@ test "failed plugin registration leaves original app routes intact" {
     assert original.body == [7]
     let added = app_dispatch(app, app_test_request("/new"))
     assert added.status == 404
+}
+
+test "route hooks run after application hooks" {
+    let app = app_new()
+    app.lifecycle.on_request.push(app_test_hook)
+    let hooks = plugin_hooks_new()
+    hooks.on_request.push(app_test_route_hook)
+    app_register_route_with_hooks(mut app, "GET", "/hooked", app_test_handler, hooks)?
+    let result = app_dispatch(app, app_test_request("/hooked"))
+    assert result.body == [6, 8, 7]
+    assert result.sent
+}
+
+test "application hooks added after route registration are not retroactive" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/snapshot", app_test_handler)?
+    app.lifecycle.on_request.push(app_test_hook)
+    let result = app_dispatch(app, app_test_request("/snapshot"))
+    assert result.body == [7]
+    assert result.sent
 }
