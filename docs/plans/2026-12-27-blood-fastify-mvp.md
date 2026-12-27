@@ -25,6 +25,8 @@ These decisions resolve the design review and are subject to plan review:
 - MVP handlers and hooks are synchronous, non-capturing function values. Effectful and concurrent request execution is deferred.
 - MVP bodies are raw bytes. JSON parsing, schema validation, and schema-based serialization are deferred; validation and serialization lifecycle stages are pass-through.
 - MVP transport uses loopback dispatch only. Real socket serving and external binding are deferred.
+- Unknown method strings return 404 instead of falling back to GET.
+- Header mapping across the `pkg/http` boundary is deferred to later transport work; MVP keeps empty header vectors.
 - Sending a reply short-circuits later pre-handler stages. A returned reply with status `>= 500` is the MVP failure signal and routes through `onError`; `send_reply` rejection does not trigger `onError`. On the normal path, `onSend` runs before sending and `onResponse` after sending. If a hook or handler already sent early, skip `onSend` because it would be after the send, but still run `onResponse` once. A second send is rejected by `send_reply`.
 - Plugin prefixes compose. Parent hooks run before child hooks. Dependencies remain visible to child scopes. Duplicate routes conflict across all scopes.
 - Paths are case-sensitive and trailing slashes are significant.
@@ -32,6 +34,7 @@ These decisions resolve the design review and are subject to plan review:
 ## File Structure
 
 - `package.blood`: package manifest and dependencies.
+- `package.lock`: generated dependency lockfile for the `http` package.
 - `types.blood`: `Header`, `Request`, `Reply`, handler function-pointer support, and response constructors.
 - `router.blood`: `Route`, `Router`, registration, matching, and conflict detection.
 - `hooks.blood`: `Hook`, lifecycle stages, ordering, short-circuiting, and error handling.
@@ -224,6 +227,7 @@ git commit -m "add blood-fastify plugins and app"
 - Modify: `package.blood`
 - Create: `logging.blood`
 - Create: `transport.blood`
+- Create: `package.lock`
 
 **Interfaces:**
 - `log_stdout(message: str) needs { std.sys.Stdio } fails { std.sys.IoError }`
@@ -231,7 +235,7 @@ git commit -m "add blood-fastify plugins and app"
 
 - [ ] **Step 1: Write failing transport/logging tests**
 
-Add a loopback dispatch test that preserves the raw request body. Add a logging test using `provide { std.sys.Stdio.Capture }` and assert `std.sys.Stdio.Capture.stdout_text()` contains the expected message.
+Add a loopback dispatch test that preserves the raw request body. Add an unknown-method test proving a 404 response and no GET route invocation. Add a logging test using `provide { std.sys.Stdio.Capture }` and assert `std.sys.Stdio.Capture.stdout_text()` contains the expected message.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -246,7 +250,7 @@ Add this dependency to `package.blood` and add `.Stdio` to package capabilities:
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
-Implement `dispatch_loopback` through `pkg/http` loopback calls. Implement `log_stdout` with `std.sys.Stdio.write_out`.
+Run `blood pkg lock` and include `package.lock`. Implement `dispatch_loopback` through `pkg/http` loopback calls; unknown method strings return `reply_text(404, "not found")` rather than falling back to GET. Implement `log_stdout` with `std.sys.Stdio.write_out`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -256,7 +260,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add package.blood logging.blood transport.blood
+git add package.blood package.lock logging.blood transport.blood
 git commit -m "add blood-fastify loopback transport and stdout logging"
 ```
 
