@@ -30,6 +30,11 @@ These decisions resolve the design review and are subject to plan review:
 - Sending a reply short-circuits later pre-handler stages. A returned reply with status `>= 500` is the MVP failure signal and routes through `onError`; `send_reply` rejection does not trigger `onError`. On the normal path, `onSend` runs before sending and `onResponse` after sending. If a hook or handler already sent early, skip `onSend` because it would be after the send, but still run `onResponse` once. A second send is rejected by `send_reply`.
 - Plugin prefixes compose. Parent hooks run before child hooks. Dependencies remain visible to child scopes. Duplicate routes conflict across all scopes.
 - Paths are case-sensitive and trailing slashes are significant.
+- Application hooks use registration-time snapshot semantics; later application hook additions do not retroactively alter existing routes.
+- Static route segments take precedence over parameter segments with deterministic lexical tie-breaking.
+- Route-level hooks are supported through `router_add_with_hooks`, `app_register_route_with_hooks`, and `plugin_add_route_with_hooks`; route hooks compose after shared and plugin-scope hooks.
+- Reply sent state is monotonic across lifecycle replacements; once any visible reply is sent, later sends and `onSend` are skipped and `sent` is preserved through `onResponse`.
+- Unknown method requests traverse the not-found lifecycle and completed transport replies are marked sent.
 
 ## File Structure
 
@@ -37,7 +42,7 @@ These decisions resolve the design review and are subject to plan review:
 - `package.lock`: generated dependency lockfile for the `http` package.
 - `types.blood`: `Header`, `Request`, `Reply`, handler function-pointer support, and response constructors.
 - `router.blood`: `Route`, `Router`, registration, matching, and conflict detection.
-- `hooks.blood`: `Hook`, lifecycle stages, ordering, short-circuiting, and error handling.
+- `hooks.blood`: `PluginHooks`, lifecycle stages, ordering, short-circuiting, and error handling.
 - `plugin.blood`: scoped plugin registration and encapsulation.
 - `app.blood`: `App`, route registration, plugin registration, and dispatch.
 - `logging.blood`: stdout-only logging.
@@ -66,12 +71,12 @@ These decisions resolve the design review and are subject to plan review:
 - `reply_text(status: u16, text: str) -> Reply`
 - `send_reply(mut reply: Reply) -> bool`
 
-- [ ] **Step 1: Initialize repository**
+- [x] **Step 1: Initialize repository**
 
 Run: `git init`
 Expected: repository created in `/home/luthfi/Projects/blood-fastify`.
 
-- [ ] **Step 2: Write failing core-type test**
+- [x] **Step 2: Write failing core-type test**
 
 Add to `types.blood`:
 
@@ -84,21 +89,21 @@ test "reply_text initializes reply" {
 }
 ```
 
-- [ ] **Step 3: Run test to verify it fails**
+- [x] **Step 3: Run test to verify it fails**
 
 Run: `blood test types.blood`
 Expected: FAIL because `reply_text` is not defined.
 
-- [ ] **Step 4: Implement core types**
+- [x] **Step 4: Implement core types**
 
 Create `package.blood` with `Package { name: "blood-fastify" }`. Implement the types, `reply_text`, and `send_reply` in `types.blood`; set `sent` to `false` and body to `std.bytes.of_str(text)`. `send_reply` returns `false` when `reply.sent` is already `true`; otherwise it sets `sent` to `true` and returns `true`.
 
-- [ ] **Step 5: Run test to verify it passes**
+- [x] **Step 5: Run test to verify it passes**
 
 Run: `blood test types.blood`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add package.blood types.blood
@@ -111,12 +116,13 @@ git commit -m "add blood-fastify core types"
 - Create: `router.blood`
 
 **Interfaces:**
-- `Route { method: str, path: str, handler: fn(Request, Reply) -> Reply }`
+- `Route { method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks }`
 - `router_new() -> Router`
 - `router_add(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict }`
+- `router_add_with_hooks(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict }`
 - `router_match(r: Router, method: str, path: str) -> Option<Route>`
 
-- [ ] **Step 1: Write failing router tests**
+- [x] **Step 1: Write failing router tests**
 
 Add tests for static matching, `{id}` parameter matching, duplicate route conflict, case sensitivity, and trailing-slash significance. Use a named test handler `hello` that returns `reply_text(200, "ok")`.
 
@@ -128,21 +134,21 @@ test "matches path parameter" {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `blood test router.blood`
 Expected: FAIL because router functions are not defined.
 
-- [ ] **Step 3: Implement router**
+- [x] **Step 3: Implement router**
 
-Store routes in registration order. Match static segments literally and `{name}` segments as one non-empty path segment. Reject duplicate method/path registrations with `RouteConflict`.
+Store routes and match static segments literally and `{name}` segments as one non-empty path segment. Static segments take precedence over parameter segments with deterministic lexical tie-breaking. Reject duplicate method/path registrations with `RouteConflict`. Support route-scoped hooks through `router_add_with_hooks`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `blood test router.blood`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add router.blood
@@ -159,25 +165,25 @@ git commit -m "add blood-fastify router"
 - `Lifecycle` fields: `on_request`, `pre_parsing`, `pre_validation`, `validation`, `pre_handler`, `pre_serialization`, `on_error`, `on_send`, and `on_response` as `Vec<fn(Request, Reply) -> Reply>`; `handler` as `fn(Request, Reply) -> Reply`.
 - `run_lifecycle(lifecycle: Lifecycle, request: Request, reply: Reply) -> Reply`
 
-- [ ] **Step 1: Write failing lifecycle tests**
+- [x] **Step 1: Write failing lifecycle tests**
 
 Add tests for hook order, short-circuit after reply send, status `>= 500` failure signaling and `onError` response replacement, normal and early-send `onSend`/`onResponse` behavior, and double-send rejection.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `blood test hooks.blood`
 Expected: FAIL because lifecycle functions are not defined.
 
-- [ ] **Step 3: Implement lifecycle runner**
+- [x] **Step 3: Implement lifecycle runner**
 
-Run each stage's hook vector in spec order and invoke `Lifecycle.handler` between `preHandler` and `preSerialization`. Treat a returned status `>= 500` as failure and run `on_error` hooks, which may return a replacement reply. Stop pre-handler stages after the first reply send. On the normal path, run `on_send` before sending and `on_response` after sending. After an early send, skip `on_send` and run `on_response` once. Use `send_reply` to reject a second send.
+Run each stage's hook vector in spec order and invoke `Lifecycle.handler` between `preHandler` and `preSerialization`. Treat a returned status `>= 500` as failure and run `on_error` hooks, which may return a replacement reply. Preserve sent state monotonically across every hook replacement, including `on_error`, `on_send`, and `on_response`. Stop pre-handler stages after the first reply send. On the normal path, run `on_send` before sending and `on_response` after sending. After an early send, skip `on_send` and run `on_response` once. Once any visible reply is sent, skip later sends and preserve `sent` through `onResponse`. Use `send_reply` to reject a second send.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `blood test hooks.blood`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add hooks.blood
@@ -193,28 +199,30 @@ git commit -m "add blood-fastify lifecycle hooks"
 **Interfaces:**
 - `app_new() -> App`
 - `app_register_route(mut app: App, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict }`
+- `app_register_route_with_hooks(mut app: App, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict }`
+- `plugin_add_route_with_hooks(mut plugin: Plugin, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict }`
 - `app_register_plugin(mut app: App, prefix: str, plugin: Plugin) fails { RouteConflict }`
 - `app_dispatch(app: App, request: Request) -> Reply`
 
-- [ ] **Step 1: Write failing plugin/app tests**
+- [x] **Step 1: Write failing plugin/app tests**
 
 Add tests for prefix composition, parent-before-child hook order, child hook isolation from parent and sibling scopes, and duplicate-route conflicts across scopes.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `blood test plugin.blood app.blood`
 Expected: FAIL because app/plugin functions are not defined.
 
-- [ ] **Step 3: Implement plugins and app**
+- [x] **Step 3: Implement plugins and app**
 
-Register plugin routes under composed prefixes. Inherit parent hooks and append child hooks. Keep child registrations isolated from parent and sibling scopes. For dispatch, select the route handler, place it in `Lifecycle.handler`, and call `run_lifecycle`.
+Register plugin routes under composed prefixes. Inherit parent hooks, append child hooks, and append route-scoped hooks after shared and plugin-scope hooks. Keep child registrations isolated from parent and sibling scopes. Application and plugin hooks use registration-time snapshot semantics; later application hook additions do not retroactively alter existing routes. For dispatch, select the route handler, place it in `Lifecycle.handler`, and call `run_lifecycle`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `blood test plugin.blood app.blood`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add plugin.blood app.blood
@@ -233,16 +241,16 @@ git commit -m "add blood-fastify plugins and app"
 - `log_stdout(message: str) needs { std.sys.Stdio } fails { std.sys.IoError }`
 - `dispatch_loopback(app: App, request: Request) -> Reply`
 
-- [ ] **Step 1: Write failing transport/logging tests**
+- [x] **Step 1: Write failing transport/logging tests**
 
 Add a loopback dispatch test that preserves the raw request body. Add an unknown-method test proving a 404 response and no GET route invocation. Add a logging test using `provide { std.sys.Stdio.Capture }` and assert `std.sys.Stdio.Capture.stdout_text()` contains the expected message.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `blood test logging.blood transport.blood`
 Expected: FAIL because transport/logging functions are not defined.
 
-- [ ] **Step 3: Implement transport and logging**
+- [x] **Step 3: Implement transport and logging**
 
 Add this dependency to `package.blood` and add `.Stdio` to package capabilities:
 
@@ -250,14 +258,14 @@ Add this dependency to `package.blood` and add `.Stdio` to package capabilities:
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
-Run `blood pkg lock` and include `package.lock`. Implement `dispatch_loopback` through `pkg/http` loopback calls; unknown method strings return `reply_text(404, "not found")` rather than falling back to GET. Implement `log_stdout` with `std.sys.Stdio.write_out`.
+Run `blood pkg lock` and include `package.lock`. Implement `dispatch_loopback` through `pkg/http` loopback calls; unknown method requests traverse the not-found lifecycle and completed transport replies are marked sent. Caught transport errors use the same completion path with a 500 `Reply`. Implement `log_stdout` with `std.sys.Stdio.write_out`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `blood test logging.blood transport.blood`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add package.blood package.lock logging.blood transport.blood
@@ -269,21 +277,21 @@ git commit -m "add blood-fastify loopback transport and stdout logging"
 **Files:**
 - Create: `fastify_tests.blood`
 
-- [ ] **Step 1: Port relevant Fastify unit tests**
+- [x] **Step 1: Port relevant Fastify unit tests**
 
 Select `fastify/fastify` tests covering routing, request/reply, lifecycle hooks, and plugin encapsulation. Rewrite them as Blood tests in `fastify_tests.blood`; do not copy JavaScript tests unchanged.
 
-- [ ] **Step 2: Run migrated tests**
+- [x] **Step 2: Run migrated tests**
 
 Run: `blood test fastify_tests.blood`
 Expected: PASS.
 
-- [ ] **Step 3: Run finish gate**
+- [x] **Step 3: Run finish gate**
 
 Run: `blood check`, `blood lint`, and `blood test`
 Expected: all pass.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add fastify_tests.blood
