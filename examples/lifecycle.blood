@@ -1,0 +1,85 @@
+namespace blood_fastify
+
+priv fn example_lifecycle_request() -> Request {
+    Request { method: "GET", path: "/", headers: [], body: [] }
+}
+
+priv fn example_lifecycle_mark(reply: Reply, byte: u8) -> Reply {
+    let result = reply.clone()
+    result.body.push(byte)
+    result
+}
+
+priv fn example_lifecycle_on_request(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 1)
+}
+
+priv fn example_lifecycle_pre_handler(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 2)
+}
+
+priv fn example_lifecycle_handler(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 3)
+}
+
+priv fn example_lifecycle_on_send(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 4)
+}
+
+priv fn example_lifecycle_on_response(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 5)
+}
+
+priv fn example_lifecycle_early_send(request: Request, reply: Reply) -> Reply {
+    let result = example_lifecycle_mark(reply, 50)
+    let _ = send_reply(mut result)
+    result
+}
+
+priv fn example_lifecycle_early_response(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 9)
+}
+
+priv fn example_lifecycle_failure_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(500, "failed")
+}
+
+priv fn example_lifecycle_error_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "handled")
+}
+
+test "example lifecycle runs hooks in order" {
+    let app = app_new()
+    app.lifecycle.on_request.push(example_lifecycle_on_request)
+    app.lifecycle.pre_handler.push(example_lifecycle_pre_handler)
+    app.lifecycle.on_send.push(example_lifecycle_on_send)
+    app.lifecycle.on_response.push(example_lifecycle_on_response)
+    app_register_route(mut app, "GET", "/", example_lifecycle_handler)?
+    let result = app_dispatch(app, example_lifecycle_request())
+    assert result.status == 200
+    assert result.body == [1, 2, 3, 4, 5]
+    assert result.sent
+}
+
+test "example lifecycle early send skips later stages" {
+    let app = app_new()
+    app.lifecycle.on_request.push(example_lifecycle_early_send)
+    app.lifecycle.pre_handler.push(example_lifecycle_pre_handler)
+    app.lifecycle.on_send.push(example_lifecycle_on_send)
+    app.lifecycle.on_response.push(example_lifecycle_early_response)
+    app_register_route(mut app, "GET", "/", example_lifecycle_handler)?
+    let result = app_dispatch(app, example_lifecycle_request())
+    assert result.status == 200
+    assert result.body == [50, 9]
+    assert result.sent
+}
+
+test "example lifecycle onError can replace a failure" {
+    let app = app_new()
+    app.lifecycle.on_error.push(example_lifecycle_error_handler)
+    app_register_route(mut app, "GET", "/", example_lifecycle_failure_handler)?
+    let result = app_dispatch(app, example_lifecycle_request())
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("handled")
+    assert result.sent
+}

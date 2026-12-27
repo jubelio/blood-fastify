@@ -1,0 +1,71 @@
+namespace blood_fastify
+
+priv fn example_routing_text_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "hello")
+}
+
+priv fn example_routing_static_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "static")
+}
+
+priv fn example_routing_parameter_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "parameter")
+}
+
+priv fn example_routing_echo_handler(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body = request.body.clone()
+    result
+}
+
+// Routing and request/reply examples. The handlers are intentionally small:
+// each test shows one framework behavior through the public App API.
+
+test "example routing dispatches a text route" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/health", example_routing_text_handler)?
+    let request = Request { method: "GET", path: "/health", headers: [], body: [] }
+    let result = app_dispatch(app, request)
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("hello")
+    assert result.sent
+}
+
+test "example routing prefers a static segment over a parameter" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/users/{id}", example_routing_parameter_handler)?
+    app_register_route(mut app, "GET", "/users/me", example_routing_static_handler)?
+    let request = Request { method: "GET", path: "/users/me", headers: [], body: [] }
+    let result = app_dispatch(app, request)
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("static")
+}
+
+test "example routing echoes arbitrary request bytes" {
+    let app = app_new()
+    app_register_route(mut app, "POST", "/echo", example_routing_echo_handler)?
+    let payload: Vec<u8> = [0u8, 255u8, 128u8, 65u8]
+    let request = Request { method: "POST", path: "/echo", headers: [], body: payload.clone() }
+    let result = app_dispatch(app, request)
+    assert result.status == 200
+    assert result.body == payload
+    assert result.sent
+}
+
+test "example reply sending rejects a second send" {
+    let reply = reply_text(200, "ok")
+    assert send_reply(mut reply)
+    assert !send_reply(mut reply)
+}
+
+test "example routing rejects duplicate method and path" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/health", example_routing_text_handler)?
+    let conflict = try {
+        app_register_route(mut app, "GET", "/health", example_routing_text_handler)?
+        false
+    } catch {
+        RouteConflict { .. } => true
+    }
+    assert conflict
+}
