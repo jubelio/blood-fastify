@@ -14,12 +14,28 @@ priv fn example_lifecycle_on_request(request: Request, reply: Reply) -> Reply {
     example_lifecycle_mark(reply, 1)
 }
 
+priv fn example_lifecycle_pre_parsing(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 6)
+}
+
+priv fn example_lifecycle_pre_validation(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 7)
+}
+
+priv fn example_lifecycle_validation(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 8)
+}
+
 priv fn example_lifecycle_pre_handler(request: Request, reply: Reply) -> Reply {
     example_lifecycle_mark(reply, 2)
 }
 
 priv fn example_lifecycle_handler(request: Request, reply: Reply) -> Reply {
     example_lifecycle_mark(reply, 3)
+}
+
+priv fn example_lifecycle_pre_serialization(request: Request, reply: Reply) -> Reply {
+    example_lifecycle_mark(reply, 10)
 }
 
 priv fn example_lifecycle_on_send(request: Request, reply: Reply) -> Reply {
@@ -37,7 +53,13 @@ priv fn example_lifecycle_early_send(request: Request, reply: Reply) -> Reply {
 }
 
 priv fn example_lifecycle_early_response(request: Request, reply: Reply) -> Reply {
-    example_lifecycle_mark(reply, 9)
+    let result = reply.clone()
+    if reply.sent {
+        result.body.push(9)
+    } else {
+        result.body.push(90)
+    }
+    result
 }
 
 priv fn example_lifecycle_failure_handler(request: Request, reply: Reply) -> Reply {
@@ -61,10 +83,14 @@ test "example lifecycle runs hooks in order" {
     assert result.sent
 }
 
-test "example lifecycle early send skips later stages" {
+test "example lifecycle early send skips every later stage" {
     let app = app_new()
     app.lifecycle.on_request.push(example_lifecycle_early_send)
+    app.lifecycle.pre_parsing.push(example_lifecycle_pre_parsing)
+    app.lifecycle.pre_validation.push(example_lifecycle_pre_validation)
+    app.lifecycle.validation.push(example_lifecycle_validation)
     app.lifecycle.pre_handler.push(example_lifecycle_pre_handler)
+    app.lifecycle.pre_serialization.push(example_lifecycle_pre_serialization)
     app.lifecycle.on_send.push(example_lifecycle_on_send)
     app.lifecycle.on_response.push(example_lifecycle_early_response)
     app_register_route(mut app, "GET", "/", example_lifecycle_handler)?

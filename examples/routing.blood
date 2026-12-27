@@ -31,14 +31,22 @@ test "example routing dispatches a text route" {
     assert result.sent
 }
 
-test "example routing prefers a static segment over a parameter" {
-    let app = app_new()
-    app_register_route(mut app, "GET", "/users/{id}", example_routing_parameter_handler)?
-    app_register_route(mut app, "GET", "/users/me", example_routing_static_handler)?
-    let request = Request { method: "GET", path: "/users/me", headers: [], body: [] }
-    let result = app_dispatch(app, request)
-    assert result.status == 200
-    assert result.body == std.bytes.of_str("static")
+test "example routing prefers static segments in either registration order" {
+    let parameter_first = app_new()
+    app_register_route(mut parameter_first, "GET", "/users/{id}", example_routing_parameter_handler)?
+    app_register_route(mut parameter_first, "GET", "/users/~", example_routing_static_handler)?
+    let static_first = app_new()
+    app_register_route(mut static_first, "GET", "/users/~", example_routing_static_handler)?
+    app_register_route(mut static_first, "GET", "/users/{id}", example_routing_parameter_handler)?
+    let parameter_first_result = app_dispatch(parameter_first, Request { method: "GET", path: "/users/~", headers: [], body: [] })
+    let static_first_result = app_dispatch(static_first, Request { method: "GET", path: "/users/~", headers: [], body: [] })
+    assert parameter_first_result.status == 200
+    assert parameter_first_result.body == std.bytes.of_str("static")
+    assert static_first_result.status == 200
+    assert static_first_result.body == std.bytes.of_str("static")
+    let parameter_result = app_dispatch(parameter_first, Request { method: "GET", path: "/users/42", headers: [], body: [] })
+    assert parameter_result.status == 200
+    assert parameter_result.body == std.bytes.of_str("parameter")
 }
 
 test "example routing echoes arbitrary request bytes" {
