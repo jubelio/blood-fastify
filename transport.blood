@@ -27,7 +27,10 @@ priv layer TransportHttpApp(move app: App, move method: http.Method, move path: 
 }
 
 pub fn dispatch_loopback(app: App, request: Request) -> Reply {
-    let method = http.derive.method_named(request.method) ?? http.Method.Get
+    let method = match http.derive.method_named(request.method) {
+        .Some(value) => value,
+        .None => return reply_text(404, "not found"),
+    }
     let url = "http://local${request.path}"
     let outgoing = http.ClientRequest.new(method, url).with_bytes_body(request.body.clone())
     provide { TransportHttpApp(app.clone(), method, request.path.clone()), http.Call.Loopback } {
@@ -66,4 +69,18 @@ test "loopback dispatch preserves the raw request body" {
     }
     let result = dispatch_loopback(app, request)
     assert result.body == payload
+}
+
+test "loopback dispatch rejects unknown methods without invoking GET routes" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/echo", transport_echo_handler)?
+    let request = Request {
+        method: "UNKNOWN",
+        path: "/echo",
+        headers: [],
+        body: [65u8],
+    }
+    let result = dispatch_loopback(app, request)
+    assert result.status == 404
+    assert result.body == std.bytes.of_str("not found")
 }
