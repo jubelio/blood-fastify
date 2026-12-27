@@ -40,8 +40,9 @@ priv fn finish_error(
     reply: Reply,
     run_on_send: bool
 ) -> Reply {
+    let was_sent = reply.sent
     let current = run_stage(lifecycle.on_error, request, reply, false, false).clone()
-    if current.sent {
+    if was_sent || current.sent {
         return run_response(lifecycle, request, current)
     }
     if run_on_send {
@@ -198,12 +199,24 @@ priv fn send_early(request: Request, reply: Reply) -> Reply {
     result
 }
 
+priv fn send_error_early(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.status = 500
+    result.body.push(50)
+    let _ = send_reply(mut result)
+    result
+}
+
 priv fn fail_handler(request: Request, reply: Reply) -> Reply {
     reply_text(500, "failed")
 }
 
 priv fn replace_error(request: Request, reply: Reply) -> Reply {
     reply_text(200, "handled")
+}
+
+priv fn replace_error_probe(request: Request, reply: Reply) -> Reply {
+    Reply { status: 200, headers: [], body: [20], sent: false }
 }
 
 priv fn double_send_handler(request: Request, reply: Reply) -> Reply {
@@ -275,4 +288,24 @@ test "double send is rejected without triggering onError" {
     let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
     assert result.body == [6, 1]
     assert result.sent
+}
+
+test "early sent error replacement skips onSend and further send" {
+    let lifecycle = lifecycle_for_test(send_error_early)
+    lifecycle.on_error.push(replace_error_probe)
+    lifecycle.on_send.push(on_send_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [20, 90]
+    assert !result.sent
+}
+
+test "onSend failure replacement does not send again" {
+    let lifecycle = lifecycle_for_test(mark_handler)
+    lifecycle.on_send.push(send_error_early)
+    lifecycle.on_error.push(replace_error_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [20, 90]
+    assert !result.sent
 }
