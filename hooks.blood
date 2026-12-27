@@ -1,0 +1,278 @@
+namespace blood_fastify
+
+pub struct Lifecycle {
+    pub on_request: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_parsing: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_validation: Vec<fn(Request, Reply) -> Reply>,
+    pub validation: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_handler: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_serialization: Vec<fn(Request, Reply) -> Reply>,
+    pub on_error: Vec<fn(Request, Reply) -> Reply>,
+    pub on_send: Vec<fn(Request, Reply) -> Reply>,
+    pub on_response: Vec<fn(Request, Reply) -> Reply>,
+    pub handler: fn(Request, Reply) -> Reply,
+}
+
+priv fn run_stage(
+    hooks: Vec<fn(Request, Reply) -> Reply>,
+    request: Request,
+    reply: Reply,
+    stop_on_send: bool,
+    stop_on_error: bool
+) -> Reply {
+    let current = reply.clone()
+    for hook in hooks {
+        if (stop_on_send && current.sent) || (stop_on_error && current.status >= 500) {
+            break
+        }
+        current = hook(request, current).clone()
+    }
+    current.clone()
+}
+
+priv fn run_response(lifecycle: Lifecycle, request: Request, reply: Reply) -> Reply {
+    run_stage(lifecycle.on_response, request, reply, false, false)
+}
+
+priv fn finish_error(
+    lifecycle: Lifecycle,
+    request: Request,
+    reply: Reply,
+    run_on_send: bool
+) -> Reply {
+    let current = run_stage(lifecycle.on_error, request, reply, false, false).clone()
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    if run_on_send {
+        let with_send = run_stage(lifecycle.on_send, request, current, true, false).clone()
+        if with_send.sent {
+            return run_response(lifecycle, request, with_send)
+        }
+        let _ = send_reply(mut with_send)
+        return run_response(lifecycle, request, with_send)
+    }
+    let _ = send_reply(mut current)
+    run_response(lifecycle, request, current)
+}
+
+pub fn run_lifecycle(lifecycle: Lifecycle, request: Request, reply: Reply) -> Reply {
+    let handler = lifecycle.handler
+    let current = run_stage(lifecycle.on_request, request, reply, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.pre_parsing, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.pre_validation, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.validation, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.pre_handler, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = handler(request, current).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.pre_serialization, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, true)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    current = run_stage(lifecycle.on_send, request, current, true, true).clone()
+    if current.status >= 500 {
+        return finish_error(lifecycle, request, current, false)
+    }
+    if current.sent {
+        return run_response(lifecycle, request, current)
+    }
+    let _ = send_reply(mut current)
+    run_response(lifecycle, request, current)
+}
+
+priv fn lifecycle_for_test(handler: fn(Request, Reply) -> Reply) -> Lifecycle {
+    Lifecycle {
+        on_request: [],
+        pre_parsing: [],
+        pre_validation: [],
+        validation: [],
+        pre_handler: [],
+        pre_serialization: [],
+        on_error: [],
+        on_send: [],
+        on_response: [],
+        handler: handler,
+    }
+}
+
+priv fn marked(reply: Reply, byte: u8) -> Reply {
+    let result = reply.clone()
+    result.body.push(byte)
+    result
+}
+
+priv fn mark_on_request(request: Request, reply: Reply) -> Reply {
+    marked(reply, 1)
+}
+
+priv fn mark_pre_parsing(request: Request, reply: Reply) -> Reply {
+    marked(reply, 2)
+}
+
+priv fn mark_pre_validation(request: Request, reply: Reply) -> Reply {
+    marked(reply, 3)
+}
+
+priv fn mark_validation(request: Request, reply: Reply) -> Reply {
+    marked(reply, 4)
+}
+
+priv fn mark_pre_handler(request: Request, reply: Reply) -> Reply {
+    marked(reply, 5)
+}
+
+priv fn mark_handler(request: Request, reply: Reply) -> Reply {
+    marked(reply, 6)
+}
+
+priv fn mark_pre_serialization(request: Request, reply: Reply) -> Reply {
+    marked(reply, 7)
+}
+
+priv fn mark_on_error(request: Request, reply: Reply) -> Reply {
+    marked(reply, 10)
+}
+
+priv fn on_send_probe(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    if reply.sent {
+        result.body.push(80)
+    } else {
+        result.body.push(8)
+    }
+    result
+}
+
+priv fn on_response_probe(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    if reply.sent {
+        result.body.push(9)
+    } else {
+        result.body.push(90)
+    }
+    result
+}
+
+priv fn send_early(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(50)
+    let _ = send_reply(mut result)
+    result
+}
+
+priv fn fail_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(500, "failed")
+}
+
+priv fn replace_error(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "handled")
+}
+
+priv fn double_send_handler(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(6)
+    let first = send_reply(mut result)
+    let second = send_reply(mut result)
+    if first && !second {
+        result.body.push(1)
+    } else {
+        result.body.push(0)
+    }
+    result
+}
+
+priv fn test_request() -> Request {
+    Request { method: "GET", path: "/", headers: [], body: [] }
+}
+
+test "runs hooks and handler in lifecycle order" {
+    let lifecycle = lifecycle_for_test(mark_handler)
+    lifecycle.on_request.push(mark_on_request)
+    lifecycle.pre_parsing.push(mark_pre_parsing)
+    lifecycle.pre_validation.push(mark_pre_validation)
+    lifecycle.validation.push(mark_validation)
+    lifecycle.pre_handler.push(mark_pre_handler)
+    lifecycle.pre_serialization.push(mark_pre_serialization)
+    lifecycle.on_send.push(on_send_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert result.sent
+}
+
+test "stops pre-handler stages after an early send" {
+    let lifecycle = lifecycle_for_test(mark_handler)
+    lifecycle.on_request.push(mark_on_request)
+    lifecycle.pre_parsing.push(mark_pre_parsing)
+    lifecycle.pre_validation.push(mark_pre_validation)
+    lifecycle.validation.push(mark_validation)
+    lifecycle.pre_handler.push(send_early)
+    lifecycle.pre_handler.push(mark_pre_handler)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [1, 2, 3, 4, 50]
+    assert result.sent
+}
+
+test "status 500 runs onError and allows response replacement" {
+    let lifecycle = lifecycle_for_test(fail_handler)
+    lifecycle.on_error.push(replace_error)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("handled")
+    assert result.sent
+}
+
+test "early send skips onSend and runs onResponse once" {
+    let lifecycle = lifecycle_for_test(send_early)
+    lifecycle.on_send.push(on_send_probe)
+    lifecycle.on_response.push(on_response_probe)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [50, 9]
+    assert result.sent
+}
+
+test "double send is rejected without triggering onError" {
+    let lifecycle = lifecycle_for_test(double_send_handler)
+    lifecycle.on_error.push(mark_on_error)
+    let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
+    assert result.body == [6, 1]
+    assert result.sent
+}
