@@ -1,0 +1,12 @@
+namespace blood_fastify
+
+pub fn log_stdout(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(message)?
+}
+
+test "log_stdout writes the message to captured stdout" {
+    provide { std.sys.Stdio.Capture } {
+        log_stdout("hello from blood")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("hello from blood")
+    }
+}

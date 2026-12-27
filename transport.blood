@@ -1,0 +1,69 @@
+namespace blood_fastify
+
+priv fn transport_body(req: http.Request) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes(req.body_bytes())
+    body
+}
+
+priv layer TransportHttpApp(move app: App, move method: http.Method, move path: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(method, path, 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) {
+            return response
+        }
+        let request = Request {
+            method: http.method_name(req.method()),
+            path: std.bytes.to_str(req.path()) ?? "",
+            headers: [],
+            body: transport_body(req),
+        }
+        let reply = app_dispatch(app, request)
+        http.Response.bytes(reply.status, reply.body.clone())
+    }
+}
+
+pub fn dispatch_loopback(app: App, request: Request) -> Reply {
+    let method = http.derive.method_named(request.method) ?? http.Method.Get
+    let url = "http://local${request.path}"
+    let outgoing = http.ClientRequest.new(method, url).with_bytes_body(request.body.clone())
+    provide { TransportHttpApp(app.clone(), method, request.path.clone()), http.Call.Loopback } {
+        try {
+            let response = http.Call.execute(outgoing)?
+            Reply {
+                status: response.status,
+                headers: [],
+                body: response.body.clone(),
+                sent: true,
+            }
+        } catch {
+            err => {
+                let _ = err
+                reply_text(500, "loopback transport failed")
+            }
+        }
+    }
+}
+
+priv fn transport_echo_handler(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body = request.body.clone()
+    result
+}
+
+test "loopback dispatch preserves the raw request body" {
+    let app = app_new()
+    app_register_route(mut app, "POST", "/echo", transport_echo_handler)?
+    let payload: Vec<u8> = [0u8, 255u8, 128u8, 65u8]
+    let request = Request {
+        method: "POST",
+        path: "/echo",
+        headers: [],
+        body: payload.clone(),
+    }
+    let result = dispatch_loopback(app, request)
+    assert result.body == payload
+}
