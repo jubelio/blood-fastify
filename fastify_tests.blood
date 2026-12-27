@@ -201,8 +201,10 @@ test "fastify early onRequest send skips later stages" {
 // failure as a returned status 500 and uses a marker to prove onError ran.
 test "fastify onError handles a handler failure" {
     let app = app_new()
-    app.lifecycle.on_error.push(fastify_error_mark)
-    app_register_route(mut app, "GET", "/", fastify_failure_handler)?
+    let route_plugin = plugin_new()
+    route_plugin.hooks.on_error.push(fastify_error_mark)
+    plugin_add_route(mut route_plugin, "GET", "/", fastify_failure_handler)?
+    app_register_plugin(mut app, "", route_plugin)?
     let result = app_dispatch(app, fastify_get("/"))
     assert result.status == 500
     assert result.body == [6, 10]
