@@ -25,7 +25,7 @@ These decisions resolve the design review and are subject to plan review:
 - MVP handlers and hooks are synchronous, non-capturing function values. Effectful and concurrent request execution is deferred.
 - MVP bodies are raw bytes. JSON parsing, schema validation, and schema-based serialization are deferred; validation and serialization lifecycle stages are pass-through.
 - MVP transport uses loopback dispatch only. Real socket serving and external binding are deferred.
-- Sending a reply short-circuits later pre-handler stages. `onError` can replace the response. `onSend` runs before sending and `onResponse` after sending. A second send is rejected.
+- Sending a reply short-circuits later pre-handler stages. A returned reply with status `>= 500` is the MVP failure signal and routes through `onError`; `send_reply` rejection does not trigger `onError`. On the normal path, `onSend` runs before sending and `onResponse` after sending. If a hook or handler already sent early, skip `onSend` because it would be after the send, but still run `onResponse` once. A second send is rejected by `send_reply`.
 - Plugin prefixes compose. Parent hooks run before child hooks. Dependencies remain visible to child scopes. Duplicate routes conflict across all scopes.
 - Paths are case-sensitive and trailing slashes are significant.
 
@@ -153,12 +153,12 @@ git commit -m "add blood-fastify router"
 
 **Interfaces:**
 - Hook values use the direct function-pointer type `fn(Request, Reply) -> Reply`; do not declare a named `Hook` alias.
-- `Lifecycle` containing the stages in the spec.
+- `Lifecycle` fields: `on_request`, `pre_parsing`, `pre_validation`, `validation`, `pre_handler`, `pre_serialization`, `on_error`, `on_send`, and `on_response` as `Vec<fn(Request, Reply) -> Reply>`; `handler` as `fn(Request, Reply) -> Reply`.
 - `run_lifecycle(lifecycle: Lifecycle, request: Request, reply: Reply) -> Reply`
 
 - [ ] **Step 1: Write failing lifecycle tests**
 
-Add tests for hook order, short-circuit after reply send, `onError` response replacement, `onSend`/`onResponse` order, and double-send rejection.
+Add tests for hook order, short-circuit after reply send, status `>= 500` failure signaling and `onError` response replacement, normal and early-send `onSend`/`onResponse` behavior, and double-send rejection.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -167,7 +167,7 @@ Expected: FAIL because lifecycle functions are not defined.
 
 - [ ] **Step 3: Implement lifecycle runner**
 
-Run stages in spec order. Stop pre-handler stages after the first reply send. Route failures through `onError`; run `onSend` before sending and `onResponse` after sending. Use `send_reply` to reject a second send.
+Run each stage's hook vector in spec order and invoke `Lifecycle.handler` between `preHandler` and `preSerialization`. Treat a returned status `>= 500` as failure and run `on_error` hooks, which may return a replacement reply. Stop pre-handler stages after the first reply send. On the normal path, run `on_send` before sending and `on_response` after sending. After an early send, skip `on_send` and run `on_response` once. Use `send_reply` to reject a second send.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -204,7 +204,7 @@ Expected: FAIL because app/plugin functions are not defined.
 
 - [ ] **Step 3: Implement plugins and app**
 
-Register plugin routes under composed prefixes. Inherit parent hooks and append child hooks. Keep child registrations isolated from parent and sibling scopes.
+Register plugin routes under composed prefixes. Inherit parent hooks and append child hooks. Keep child registrations isolated from parent and sibling scopes. For dispatch, select the route handler, place it in `Lifecycle.handler`, and call `run_lifecycle`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
