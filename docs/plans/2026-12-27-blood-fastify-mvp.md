@@ -61,6 +61,7 @@ These decisions resolve the design review and are subject to plan review:
 - `Reply { status: u16, headers: Vec<Header>, body: Vec<u8>, sent: bool }`
 - `Handler = fn(move Request, move Reply) -> Reply`
 - `reply_text(status: u16, text: str) -> Reply`
+- `send_reply(mut reply: Reply) -> bool`
 
 - [ ] **Step 1: Initialize repository**
 
@@ -87,7 +88,7 @@ Expected: FAIL because `reply_text` is not defined.
 
 - [ ] **Step 4: Implement core types**
 
-Create `package.blood` with `Package { name: "blood-fastify" }`. Implement the types and `reply_text` in `types.blood`; set `sent` to `false` and body to `std.bytes.of_str(text)`.
+Create `package.blood` with `Package { name: "blood-fastify" }`. Implement the types, `reply_text`, and `send_reply` in `types.blood`; set `sent` to `false` and body to `std.bytes.of_str(text)`. `send_reply` returns `false` when `reply.sent` is already `true`; otherwise it sets `sent` to `true` and returns `true`.
 
 - [ ] **Step 5: Run test to verify it passes**
 
@@ -166,7 +167,7 @@ Expected: FAIL because lifecycle functions are not defined.
 
 - [ ] **Step 3: Implement lifecycle runner**
 
-Run stages in spec order. Stop pre-handler stages after the first reply send. Route failures through `onError`; run `onSend` before sending and `onResponse` after sending. Reject a second send.
+Run stages in spec order. Stop pre-handler stages after the first reply send. Route failures through `onError`; run `onSend` before sending and `onResponse` after sending. Use `send_reply` to reject a second send.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
