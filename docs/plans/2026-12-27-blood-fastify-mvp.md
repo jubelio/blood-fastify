@@ -119,7 +119,7 @@ Add tests for static matching, `{id}` parameter matching, duplicate route confli
 
 ```blood
 test "matches path parameter" {
-    let mut r = router_new()
+    let r = router_new()
     router_add(mut r, "GET", "/users/{id}", hello)?
     assert router_match(r, "GET", "/users/42").is_some()
 }
