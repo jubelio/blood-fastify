@@ -42,7 +42,10 @@ priv fn finish_error(
 ) -> Reply {
     let was_sent = reply.sent
     let current = run_stage(lifecycle.on_error, request, reply, false, false).clone()
-    if was_sent || current.sent {
+    if was_sent {
+        current.sent = true
+    }
+    if current.sent {
         return run_response(lifecycle, request, current)
     }
     if run_on_send {
@@ -296,8 +299,8 @@ test "early sent error replacement skips onSend and further send" {
     lifecycle.on_send.push(on_send_probe)
     lifecycle.on_response.push(on_response_probe)
     let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
-    assert result.body == [20, 90]
-    assert !result.sent
+    assert result.body == [20, 9]
+    assert result.sent
 }
 
 test "onSend failure replacement does not send again" {
@@ -306,6 +309,6 @@ test "onSend failure replacement does not send again" {
     lifecycle.on_error.push(replace_error_probe)
     lifecycle.on_response.push(on_response_probe)
     let result = run_lifecycle(lifecycle, test_request(), reply_text(200, ""))
-    assert result.body == [20, 90]
-    assert !result.sent
+    assert result.body == [20, 9]
+    assert result.sent
 }
