@@ -1,0 +1,256 @@
+namespace blood_fastify
+
+// Migrated from fastify/fastify at
+// 683453c4734ec0e15e11de66d1ce659a232a9776.
+// These are Blood rewrites of the MVP-relevant behaviors, not JavaScript
+// compatibility tests. Deferred JSON, decorators, async execution, and
+// header mapping are intentionally not part of this file.
+
+priv fn fastify_text_handler(request: Request, reply: Reply) -> Reply {
+    reply_text(200, "hello world")
+}
+
+priv fn fastify_echo_handler(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body = request.body.clone()
+    result
+}
+
+priv fn fastify_get(path: str) -> Request {
+    Request { method: "GET", path: path.clone(), headers: [], body: [] }
+}
+
+priv fn fastify_mark(reply: Reply, byte: u8) -> Reply {
+    let result = reply.clone()
+    result.body.push(byte)
+    result
+}
+
+priv fn fastify_on_request_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 1)
+}
+
+priv fn fastify_pre_parsing_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 2)
+}
+
+priv fn fastify_pre_validation_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 3)
+}
+
+priv fn fastify_validation_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 4)
+}
+
+priv fn fastify_pre_handler_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 5)
+}
+
+priv fn fastify_handler_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 6)
+}
+
+priv fn fastify_pre_serialization_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 7)
+}
+
+priv fn fastify_on_send_probe(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    if reply.sent {
+        result.body.push(80)
+    } else {
+        result.body.push(8)
+    }
+    result
+}
+
+priv fn fastify_on_response_probe(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    if reply.sent {
+        result.body.push(9)
+    } else {
+        result.body.push(90)
+    }
+    result
+}
+
+priv fn fastify_early_send(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body = std.bytes.of_str("hello")
+    let _ = send_reply(mut result)
+    result
+}
+
+priv fn fastify_failure_handler(request: Request, reply: Reply) -> Reply {
+    Reply { status: 500, headers: [], body: [6], sent: false }
+}
+
+priv fn fastify_error_mark(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 10)
+}
+
+priv fn fastify_plugin_handler(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 4)
+}
+
+priv fn fastify_parent_hook(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 1)
+}
+
+priv fn fastify_child_hook(request: Request, reply: Reply) -> Reply {
+    fastify_mark(reply, 3)
+}
+
+// Upstream: test/route.1.test.js — "route - get".
+test "fastify static route matching" {
+    let router = router_new()
+    router_add(mut router, "GET", "/", fastify_text_handler)?
+    assert router_match(router, "GET", "/").is_some()
+    assert !router_match(router, "GET", "/missing").is_some()
+}
+
+// Upstream: test/find-route.test.js — "findRoute should return the route
+// when found" and "findRoute should return null when route cannot be found
+// due to a different path". Fastify's :artistId is written as the MVP's
+// {artistId} parameter segment.
+test "fastify path parameter route matching" {
+    let router = router_new()
+    router_add(mut router, "GET", "/artists/{artistId}", fastify_text_handler)?
+    assert router_match(router, "GET", "/artists/42").is_some()
+    assert !router_match(router, "GET", "/books/42").is_some()
+}
+
+// Upstream: test/throw.test.js — "Fastify should throw on multiple assignment
+// to the same route".
+test "fastify duplicate route registration conflicts" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/", fastify_text_handler)?
+    let conflict = try {
+        app_register_route(mut app, "GET", "/", fastify_text_handler)?
+        false
+    } catch {
+        RouteConflict { .. } => true
+    }
+    assert conflict
+}
+
+// Upstream: test/sync-routes.test.js — "sync route".
+test "fastify sync route returns a text reply" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/", fastify_text_handler)?
+    let result = app_dispatch(app, fastify_get("/"))
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("hello world")
+    assert result.sent
+}
+
+// Upstream: test/buffer.test.js — "Buffer test / should return 200 if the
+// body is not empty". The MVP has raw bytes and no JSON content parser, so
+// the non-empty body case is rewritten as a binary echo through loopback.
+test "fastify loopback preserves a raw request body" {
+    let app = app_new()
+    app_register_route(mut app, "POST", "/echo", fastify_echo_handler)?
+    let payload: Vec<u8> = [0u8, 255u8, 128u8, 65u8]
+    let request = Request {
+        method: "POST",
+        path: "/echo",
+        headers: [],
+        body: payload.clone(),
+    }
+    let result = dispatch_loopback(app, request)
+    assert result.status == 200
+    assert result.body == payload
+    assert result.sent
+}
+
+// Upstream: test/hooks.test.js — "hooks" (the normal GET path), with the
+// MVP's explicit validation stage and sent-state probes. Each stage has one
+// hook so this does not add deferred same-stage ordering coverage.
+test "fastify lifecycle runs stages in order" {
+    let app = app_new()
+    app.lifecycle.on_request.push(fastify_on_request_mark)
+    app.lifecycle.pre_parsing.push(fastify_pre_parsing_mark)
+    app.lifecycle.pre_validation.push(fastify_pre_validation_mark)
+    app.lifecycle.validation.push(fastify_validation_mark)
+    app.lifecycle.pre_handler.push(fastify_pre_handler_mark)
+    app.lifecycle.pre_serialization.push(fastify_pre_serialization_mark)
+    app.lifecycle.on_send.push(fastify_on_send_probe)
+    app.lifecycle.on_response.push(fastify_on_response_probe)
+    app_register_route(mut app, "GET", "/", fastify_handler_mark)?
+    let result = app_dispatch(app, fastify_get("/"))
+    assert result.body == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert result.sent
+}
+
+// Upstream: test/hooks-async.test.js — "early termination, onRequest async".
+// The Blood rewrite is synchronous and checks that later stages and the
+// handler are skipped after the early send.
+test "fastify early onRequest send skips later stages" {
+    let app = app_new()
+    app.lifecycle.on_request.push(fastify_early_send)
+    app.lifecycle.pre_handler.push(fastify_pre_handler_mark)
+    app_register_route(mut app, "GET", "/", fastify_handler_mark)?
+    let result = app_dispatch(app, fastify_get("/"))
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("hello")
+    assert result.sent
+}
+
+// Upstream: test/route-hooks.test.js — "onError on route" and
+// test/500s.test.js — "custom 500 with hooks". The MVP represents the
+// failure as a returned status 500 and uses a marker to prove onError ran.
+test "fastify onError handles a handler failure" {
+    let app = app_new()
+    app.lifecycle.on_error.push(fastify_error_mark)
+    app_register_route(mut app, "GET", "/", fastify_failure_handler)?
+    let result = app_dispatch(app, fastify_get("/"))
+    assert result.status == 500
+    assert result.body == [6, 10]
+    assert result.sent
+}
+
+// Upstream: test/route-prefix.test.js — "Prefix options should add a prefix
+// for all the routes inside a register / 1".
+test "fastify plugin prefixes compose through nested scopes" {
+    let leaf = plugin_new()
+    plugin_add_route(mut leaf, "GET", "/first", fastify_text_handler)?
+    let child = plugin_with_prefix("/v2")
+    plugin_add_child(mut child, leaf)
+    let root = plugin_with_prefix("/v1")
+    plugin_add_child(mut root, child)
+    let app = app_new()
+    app_register_plugin(mut app, "", root)?
+    let result = app_dispatch(app, fastify_get("/v1/v2/first"))
+    assert result.status == 200
+    assert result.body == std.bytes.of_str("hello world")
+    assert result.sent
+}
+
+// Upstream: test/hooks.test.js — "onRequest hook should support
+// encapsulation / 1", with the plan's parent-before-child ordering.
+test "fastify parent hooks run before child hooks" {
+    let app = app_new()
+    app.lifecycle.on_request.push(fastify_parent_hook)
+    let child = plugin_with_prefix("/child")
+    child.hooks.on_request.push(fastify_child_hook)
+    plugin_add_route(mut child, "GET", "/route", fastify_plugin_handler)?
+    app_register_plugin(mut app, "", child)?
+    let result = app_dispatch(app, fastify_get("/child/route"))
+    assert result.body == [1, 3, 4]
+    assert result.sent
+}
+
+// Upstream: test/hooks.test.js — "onRequest hook should support
+// encapsulation / 1". A child hook must not run for a parent route.
+test "fastify child hook does not leak to the parent route" {
+    let app = app_new()
+    app.lifecycle.on_request.push(fastify_parent_hook)
+    app_register_route(mut app, "GET", "/parent", fastify_plugin_handler)?
+    let child = plugin_with_prefix("/child")
+    child.hooks.on_request.push(fastify_child_hook)
+    plugin_add_route(mut child, "GET", "/route", fastify_plugin_handler)?
+    app_register_plugin(mut app, "", child)?
+    let result = app_dispatch(app, fastify_get("/parent"))
+    assert result.body == [1, 4]
+    assert result.sent
+}
