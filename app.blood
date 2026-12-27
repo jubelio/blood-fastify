@@ -7,9 +7,9 @@ priv struct AppRoute {
 }
 
 pub struct App {
-    pub router: Router
+    priv router: Router
     pub lifecycle: Lifecycle
-    routes: Vec<AppRoute>
+    priv routes: Vec<AppRoute>
 }
 
 priv fn app_placeholder(request: Request, reply: Reply) -> Reply {
@@ -102,12 +102,13 @@ pub fn app_register_route(mut app: App, method: str, path: str, handler: fn(Requ
     }
     let lifecycle = app.lifecycle.clone()
     lifecycle.handler = handler
-    router_add(mut app.router, method, path, handler)?
-    app.routes.push(AppRoute {
+    let pending: Vec<AppRoute> = []
+    pending.push(AppRoute {
         method: method.clone(),
         path: path.clone(),
         lifecycle: lifecycle,
     })
+    app_commit_routes(mut app, move pending)?
 }
 
 priv fn app_pending_conflicts(existing: Vec<AppRoute>, pending: Vec<AppRoute>) -> bool {
@@ -128,21 +129,28 @@ priv fn app_pending_conflicts(existing: Vec<AppRoute>, pending: Vec<AppRoute>) -
     false
 }
 
+priv fn app_commit_routes(mut app: App, move pending: Vec<AppRoute>) fails { RouteConflict } {
+    let candidate_router = app.router.clone()
+    let validation = pending.clone()
+    for route in move validation {
+        let handler_view: view fn(Request, Reply) -> Reply = route.lifecycle.handler
+        router_add(mut candidate_router, route.method, route.path, handler_view)?
+    }
+    let candidate_routes = app.routes.clone()
+    for route in move pending {
+        candidate_routes.push(route)
+    }
+    app.router = candidate_router
+    app.routes = candidate_routes
+}
+
 pub fn app_register_plugin(mut app: App, prefix: str, plugin: Plugin) fails { RouteConflict } {
     let owned_plugin = plugin.clone()
     let pending = app_collect_routes(move owned_plugin, prefix, app.lifecycle)
     if app_pending_conflicts(app.routes, pending) {
         fail RouteConflict {}
     }
-    for route in move pending {
-        let handler_view: view fn(Request, Reply) -> Reply = route.lifecycle.handler
-        router_add(mut app.router, route.method, route.path, handler_view)?
-        app.routes.push(AppRoute {
-            method: route.method.clone(),
-            path: route.path.clone(),
-            lifecycle: route.lifecycle,
-        })
-    }
+    app_commit_routes(mut app, move pending)?
 }
 
 priv fn app_route_lifecycle(routes: Vec<AppRoute>, method: str, path: str) -> Option<Lifecycle> {
@@ -166,7 +174,7 @@ pub fn app_dispatch(app: App, request: Request) -> Reply {
                 }
                 .None => {
                     let lifecycle = app.lifecycle.clone()
-                    lifecycle.handler = app_not_found
+                    lifecycle.handler = route.handler
                     run_lifecycle(lifecycle, request, reply_text(200, ""))
                 }
             }
@@ -216,4 +224,33 @@ test "app rejects duplicate direct and plugin routes" {
         RouteConflict { .. } => true
     }
     assert conflict
+}
+
+test "dispatch does not turn a matched route into 404 without lifecycle metadata" {
+    let app = app_new()
+    router_add(mut app.router, "GET", "/router-only", app_test_handler)?
+    let result = app_dispatch(app, app_test_request("/router-only"))
+    assert result.status == 200
+    assert result.body == [7]
+    assert result.sent
+}
+
+test "failed plugin registration leaves original app routes intact" {
+    let app = app_new()
+    app_register_route(mut app, "GET", "/original", app_test_handler)?
+    router_add(mut app.router, "GET", "/conflict", app_test_handler)?
+    let plugin = plugin_new()
+    plugin_add_route(mut plugin, "GET", "/new", app_test_handler)?
+    plugin_add_route(mut plugin, "GET", "/conflict", app_test_handler)?
+    let conflict = try {
+        app_register_plugin(mut app, "", plugin)?
+        false
+    } catch {
+        RouteConflict { .. } => true
+    }
+    assert conflict
+    let original = app_dispatch(app, app_test_request("/original"))
+    assert original.body == [7]
+    let added = app_dispatch(app, app_test_request("/new"))
+    assert added.status == 404
 }
