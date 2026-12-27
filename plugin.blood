@@ -1,0 +1,156 @@
+namespace blood_fastify
+
+pub struct PluginHooks {
+    pub on_request: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_parsing: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_validation: Vec<fn(Request, Reply) -> Reply>,
+    pub validation: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_handler: Vec<fn(Request, Reply) -> Reply>,
+    pub pre_serialization: Vec<fn(Request, Reply) -> Reply>,
+    pub on_error: Vec<fn(Request, Reply) -> Reply>,
+    pub on_send: Vec<fn(Request, Reply) -> Reply>,
+    pub on_response: Vec<fn(Request, Reply) -> Reply>,
+}
+
+pub struct Plugin {
+    pub prefix: str,
+    pub routes: Vec<Route>,
+    pub hooks: PluginHooks,
+    pub children: Vec<Plugin>,
+}
+
+priv fn plugin_hooks_new() -> PluginHooks {
+    PluginHooks {
+        on_request: [],
+        pre_parsing: [],
+        pre_validation: [],
+        validation: [],
+        pre_handler: [],
+        pre_serialization: [],
+        on_error: [],
+        on_send: [],
+        on_response: [],
+    }
+}
+
+pub fn plugin_new() -> Plugin {
+    Plugin { prefix: "", routes: [], hooks: plugin_hooks_new(), children: [] }
+}
+
+pub fn plugin_with_prefix(prefix: str) -> Plugin {
+    let plugin = plugin_new()
+    plugin.prefix = prefix.clone()
+    plugin
+}
+
+pub fn plugin_add_route(mut plugin: Plugin, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict } {
+    for route in plugin.routes {
+        if route.method == method && route.path == path {
+            fail RouteConflict {}
+        }
+    }
+    plugin.routes.push(Route {
+        method: method.clone(),
+        path: path.clone(),
+        handler: handler,
+    })
+}
+
+pub fn plugin_add_child(mut plugin: Plugin, child: Plugin) {
+    plugin.children.push(child.clone())
+}
+
+priv fn plugin_test_handler(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(4)
+    result
+}
+
+priv fn plugin_test_parent_hook(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(1)
+    result
+}
+
+priv fn plugin_test_root_hook(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(2)
+    result
+}
+
+priv fn plugin_test_child_hook(request: Request, reply: Reply) -> Reply {
+    let result = reply.clone()
+    result.body.push(3)
+    result
+}
+
+priv fn plugin_test_request(path: str) -> Request {
+    Request { method: "GET", path: path.clone(), headers: [], body: [] }
+}
+
+test "plugin prefixes compose through nested scopes" {
+    let app = app_new()
+    let leaf = plugin_new()
+    plugin_add_route(mut leaf, "GET", "/users", plugin_test_handler)?
+    let child = plugin_with_prefix("/v1")
+    plugin_add_child(mut child, leaf)
+    let root = plugin_new()
+    plugin_add_child(mut root, child)
+    app_register_plugin(mut app, "/api", root)?
+    let result = app_dispatch(app, plugin_test_request("/api/v1/users"))
+    assert result.status == 200
+    assert result.body == [4]
+    assert result.sent
+}
+
+test "parent hooks run before child hooks" {
+    let app = app_new()
+    app.lifecycle.on_request.push(plugin_test_parent_hook)
+    let child = plugin_new()
+    child.hooks.on_request.push(plugin_test_child_hook)
+    plugin_add_route(mut child, "GET", "/ordered", plugin_test_handler)?
+    let child_scope = plugin_with_prefix("/child")
+    plugin_add_child(mut child_scope, child)
+    let root = plugin_new()
+    root.hooks.on_request.push(plugin_test_root_hook)
+    plugin_add_child(mut root, child_scope)
+    app_register_plugin(mut app, "", root)?
+    let result = app_dispatch(app, plugin_test_request("/child/ordered"))
+    assert result.body == [1, 2, 3, 4]
+    assert result.sent
+}
+
+test "child hooks do not leak to parent or sibling scopes" {
+    let app = app_new()
+    app.lifecycle.on_request.push(plugin_test_parent_hook)
+    app_register_route(mut app, "GET", "/parent", plugin_test_handler)?
+    let child = plugin_with_prefix("/child")
+    child.hooks.on_request.push(plugin_test_child_hook)
+    plugin_add_route(mut child, "GET", "/route", plugin_test_handler)?
+    app_register_plugin(mut app, "", child)?
+    let sibling = plugin_with_prefix("/sibling")
+    plugin_add_route(mut sibling, "GET", "/route", plugin_test_handler)?
+    app_register_plugin(mut app, "", sibling)?
+    let parent_result = app_dispatch(app, plugin_test_request("/parent"))
+    assert parent_result.body == [1, 4]
+    let sibling_result = app_dispatch(app, plugin_test_request("/sibling/route"))
+    assert sibling_result.body == [1, 4]
+    let child_result = app_dispatch(app, plugin_test_request("/child/route"))
+    assert child_result.body == [1, 3, 4]
+}
+
+test "duplicate routes conflict across plugin scopes" {
+    let app = app_new()
+    let first = plugin_with_prefix("/api")
+    plugin_add_route(mut first, "GET", "/users", plugin_test_handler)?
+    app_register_plugin(mut app, "", first)?
+    let second = plugin_with_prefix("/api")
+    plugin_add_route(mut second, "GET", "/users", plugin_test_handler)?
+    let conflict = try {
+        app_register_plugin(mut app, "", second)?
+        false
+    } catch {
+        RouteConflict { .. } => true
+    }
+    assert conflict
+}
