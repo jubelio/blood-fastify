@@ -32,7 +32,7 @@ These decisions resolve the design review and are subject to plan review:
 ## File Structure
 
 - `package.blood`: package manifest and dependencies.
-- `types.blood`: `Header`, `Request`, `Reply`, `Handler`, and response constructors.
+- `types.blood`: `Header`, `Request`, `Reply`, handler function-pointer support, and response constructors.
 - `router.blood`: `Route`, `Router`, registration, matching, and conflict detection.
 - `hooks.blood`: `Hook`, lifecycle stages, ordering, short-circuiting, and error handling.
 - `plugin.blood`: scoped plugin registration and encapsulation.
@@ -59,7 +59,7 @@ These decisions resolve the design review and are subject to plan review:
 - `Header { name: str, value: str }`
 - `Request { method: str, path: str, headers: Vec<Header>, body: Vec<u8> }`
 - `Reply { status: u16, headers: Vec<Header>, body: Vec<u8>, sent: bool }`
-- `Handler = fn(move Request, move Reply) -> Reply`
+- Handler values use the direct function-pointer type `fn(Request, Reply) -> Reply`; do not declare a named `Handler` alias.
 - `reply_text(status: u16, text: str) -> Reply`
 - `send_reply(mut reply: Reply) -> bool`
 
@@ -108,9 +108,9 @@ git commit -m "add blood-fastify core types"
 - Create: `router.blood`
 
 **Interfaces:**
-- `Route { method: str, path: str, handler: Handler }`
+- `Route { method: str, path: str, handler: fn(Request, Reply) -> Reply }`
 - `router_new() -> Router`
-- `router_add(mut r: Router, method: str, path: str, handler: Handler) fails { RouteConflict }`
+- `router_add(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict }`
 - `router_match(r: Router, method: str, path: str) -> Option<Route>`
 
 - [ ] **Step 1: Write failing router tests**
@@ -152,7 +152,7 @@ git commit -m "add blood-fastify router"
 - Create: `hooks.blood`
 
 **Interfaces:**
-- `Hook = fn(move Request, move Reply) -> Reply`
+- Hook values use the direct function-pointer type `fn(Request, Reply) -> Reply`; do not declare a named `Hook` alias.
 - `Lifecycle` containing the stages in the spec.
 - `run_lifecycle(lifecycle: Lifecycle, request: Request, reply: Reply) -> Reply`
 
@@ -189,7 +189,7 @@ git commit -m "add blood-fastify lifecycle hooks"
 
 **Interfaces:**
 - `app_new() -> App`
-- `app_register_route(mut app: App, method: str, path: str, handler: Handler) fails { RouteConflict }`
+- `app_register_route(mut app: App, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict }`
 - `app_register_plugin(mut app: App, prefix: str, plugin: Plugin) fails { RouteConflict }`
 - `app_dispatch(app: App, request: Request) -> Reply`
 
