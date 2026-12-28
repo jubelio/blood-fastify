@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Compare blood-fastify with Node Fastify in Docker. See README.md.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+LABEL=blood-fastify.bench=true
+IMAGES=(blood-fastify-bench/blood blood-fastify-bench/fastify blood-fastify-bench/load)
+
+usage() {
+  cat >&2 <<'TEXT'
+usage: run.sh [--quick] [--save] [--allow-poll]
+       run.sh clean
+  --quick       a one-minute check that everything works; its numbers are rough
+  --save        also write a report to docs/reports/ (not with --quick)
+  --allow-poll  measure even where Blood cannot use io_uring, and say so
+  clean         remove this benchmark's images and anything a killed run left
+TEXT
+  exit 2
+}
+
+log() { echo "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+clean() {
+  local ids image
+  ids=$(docker ps -aq --filter "label=$LABEL")
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker rm -f $ids >&2
+  for image in "${IMAGES[@]}"; do
+    if docker image inspect "$image" > /dev/null 2>&1; then docker image rm "$image" >&2; fi
+  done
+}
+
+quick='' save='' allow_poll=''
+if [ "${1:-}" = clean ]; then
+  [ $# -eq 1 ] || usage
+  clean
+  exit
+fi
+for arg in "$@"; do
+  case $arg in
+    --quick) quick=1 ;;
+    --save) save=1 ;;
+    --allow-poll) allow_poll=1 ;;
+    *) usage ;;
+  esac
+done
+[ -z "$quick" ] || [ -z "$save" ] || usage
+
+if [ -n "$quick" ]; then rounds=1 warmup=1 seconds=2; else rounds=3 warmup=5 seconds=10; fi
+
+export COMPOSE_PROJECT_NAME=${BENCH_PROJECT:-blood-fastify-bench-$$}
+export WORKERS=1 SERVER_CPUS=0 LOAD_CPUS=0
+work=$(mktemp -d)
+
+cleanup() {
+  local status=$?
+  trap '' INT TERM
+  docker compose down --volumes --remove-orphans > "$work/down" 2>&1 || { cat "$work/down" >&2; log "cleanup failed; try: run.sh clean"; }
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# load SCRIPT ARGS...: run a script beside the current server.
+load() { docker compose run --rm --no-deps -T "load-$server" "$@" < /dev/null; }
+
+# tool ARGS...: run a command in the load image, without a server.
+tool() { docker run --rm -i --label "$LABEL" --network none blood-fastify-bench/load "$@"; }
+
+poll=''
+check_io_uring() {
+  local rings
+  rings=$(docker compose exec -T blood ls -l /proc/1/fd < /dev/null | grep -c io_uring || true)
+  [ "$rings" -lt "$WORKERS" ] || return 0
+  [ -n "$allow_poll" ] || die "Blood is not using io_uring here, so this would measure its slower Poll loop.
+Look for: kernel.io_uring_disabled set on the host, a seccomp profile that blocks it, or a
+container runtime that does. Use --allow-poll to measure anyway."
+  poll=1
+}
+
+log "building..."
+docker compose build >&2
+topology=$(tool sh -c 'lscpu -p=CPU,CORE,SOCKET | node topology.mjs' < /dev/null)
+eval "$topology"
+export LOAD_CPUS
+[ "$WORKER_COUNTS" = "1 4" ] || log "notice: 4 workers need at least 5 physical cores; measuring only: $WORKER_COUNTS"
+
+touch "$work/rows"
+servers="blood fastify"
+for round in $(seq "$rounds"); do
+  for WORKERS in $WORKER_COUNTS; do
+    cpus="SERVER_CPUS_$WORKERS"
+    SERVER_CPUS=${!cpus}
+    for server in $servers; do
+      docker compose up -d --no-build "$server" > "$work/up" 2>&1 || { cat "$work/up" >&2; die "$server did not start"; }
+      load check.mjs >&2 || { docker compose logs "$server" >&2; die "$server gives wrong answers"; }
+      [ "$server" != blood ] || check_io_uring
+      log "round $round of $rounds: measuring $server with $WORKERS worker(s)"
+      # Cases without a row count as failed in the table.
+      load measure.mjs "$server" "$WORKERS" "$round" "$warmup" "$seconds" >> "$work/rows" \
+        || { log "$server failed during the measurement:"; docker compose logs --tail 20 "$server" >&2; }
+      docker compose rm -sf "$server" > /dev/null 2>&1
+    done
+  done
+  # Swap the order, so that neither server always runs on a warmer machine.
+  servers=$(echo "$servers" | awk '{ print $2, $1 }')
+done
+
+failed=''
+# shellcheck disable=SC2086
+tool node report.mjs "$rounds" $WORKER_COUNTS < "$work/rows" > "$work/table" || failed=1
+[ -s "$work/table" ] || die "no report"
+{
+  echo
+  if [ -n "$poll" ]; then
+    echo "**Blood used its \`Poll\` event loop**, because \`io_uring\` was unavailable in this container. These numbers do not show its default loop on Linux."
+    echo
+  fi
+  echo "Median of $rounds round(s) of $seconds s, each after $warmup s of warm-up. 100 connections; 20 for the slow case."
+} >> "$work/table"
+cat "$work/table"
+
+if [ -n "$save" ]; then
+  root=$(cd .. && pwd)
+  name="$root/docs/reports/$(date +%F)-docker-benchmark"
+  file="$name.md" n=2
+  while [ -e "$file" ]; do file="$name-$n.md"; n=$((n + 1)); done
+  mkdir -p "$root/docs/reports"
+  dirty=''
+  [ -z "$(git -C "$root" status --porcelain)" ] || dirty=', with uncommitted changes'
+  {
+    echo "# Docker benchmark"
+    echo
+    echo "Date: $(date +%F). Written by \`benchmarks/run.sh --save\`."
+    echo
+    echo "- Commit: $(git -C "$root" rev-parse --short HEAD)$dirty"
+    tool sh -c 'echo "- CPU: $(lscpu | sed -n "s/^Model name: *//p")"; echo "- Kernel: $(uname -r)"' < /dev/null
+    echo "- Container runtime: $(docker info --format '{{.OperatingSystem}} {{.ServerVersion}}')"
+    echo "- Blood $(sed -n 's/^ARG BLOOD_VERSION=//p' Dockerfile), Node $(tool node -p process.versions.node < /dev/null), Fastify $(sed -n 's/.*"fastify": "\([^"]*\)".*/\1/p' fastify_server/package.json), autocannon $(sed -n 's/.*"autocannon": "\([^"]*\)".*/\1/p' load/package.json)"
+    echo
+    cat "$work/table"
+  } > "$work/report"
+  cp "$work/report" "$file"
+  log "saved $file"
+fi
+[ -z "$failed" ] || die "some cases failed"

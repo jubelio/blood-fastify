@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Tests run.sh against real containers. Takes about two minutes once the images are built.
+# `clean` is tested last, so this removes the benchmark's images.
+set -uo pipefail
+# Job control gives each background run its own process group, as a terminal would.
+set -m
+cd "$(dirname "$0")"
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+failures=0
+
+fail() { echo "FAIL $1: $2"; failures=$((failures + 1)); }
+
+expect_status() { [ "$2" -eq "$3" ] || fail "$1" "exit $2, expected $3: $(tail -n 3 "$logs/$1.err")"; }
+
+expect_nothing_left() {
+  local left
+  left=$(docker ps -aq --filter "label=com.docker.compose.project=bench-test-$1"
+         docker network ls -q --filter "label=com.docker.compose.project=bench-test-$1")
+  [ -z "$left" ] || fail "$1" "left behind: $left"
+}
+
+# start NAME ARGS...: run in the background, with its own project and logs.
+start() {
+  local name=$1; shift
+  BENCH_PROJECT="bench-test-$name" ./run.sh "$@" > "$logs/$name.out" 2> "$logs/$name.err" &
+}
+
+# until_measuring NAME PID
+until_measuring() {
+  for _ in $(seq 1200); do
+    grep -q measuring "$logs/$1.err" && return
+    kill -0 "$2" 2>/dev/null || break
+    sleep 0.1
+  done
+  fail "$1" "never started measuring: $(tail -n 3 "$logs/$1.err")"
+}
+
+for args in --unknown "--quick --save"; do
+  # shellcheck disable=SC2086
+  ./run.sh $args > "$logs/usage.out" 2> "$logs/usage.err"
+  expect_status usage $? 2
+  grep -q usage: "$logs/usage.err" || fail usage "no usage for: $args"
+done
+
+# Build once, so that the parallel runs below only use the cache.
+docker compose build > "$logs/build" 2>&1 || { tail -n 20 "$logs/build"; exit 1; }
+
+start quick --quick --allow-poll; quick=$!
+start interrupt --quick --allow-poll; interrupt=$!
+start killed --quick --allow-poll; killed=$!
+# The default seccomp profile blocks io_uring.
+BENCH_SECCOMP=builtin start seccomp --quick; seccomp=$!
+
+# First, while Blood is still the server being measured.
+until_measuring killed $killed
+docker kill "$(docker ps -q --filter label=com.docker.compose.project=bench-test-killed --filter label=com.docker.compose.service=blood)" > /dev/null \
+  || fail killed "no server to kill"
+until_measuring interrupt $interrupt
+kill -INT -- "-$interrupt"
+wait $interrupt; expect_status interrupt $? 130
+expect_nothing_left interrupt
+
+wait $killed; expect_status killed $? 1
+grep -q '^| GET | 1 | 10 | failed |' "$logs/killed.out" || fail killed "the table does not say failed"
+expect_nothing_left killed
+
+wait $seccomp; expect_status seccomp $? 1
+grep -q io_uring "$logs/seccomp.err" || fail seccomp "io_uring is not named"
+[ ! -s "$logs/seccomp.out" ] || fail seccomp "printed results"
+expect_nothing_left seccomp
+
+wait $quick; expect_status quick $? 0
+[ "$(grep -cE '^\| (GET|POST|Slow)' "$logs/quick.out")" -ge 5 ] || fail quick "the table is incomplete"
+! grep -q failed "$logs/quick.out" || fail quick "a case failed"
+expect_nothing_left quick
+cat "$logs/quick.out"
+
+./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
+[ -z "$(docker images -q 'blood-fastify-bench/*')" ] || fail clean "images remain"
+docker image inspect node:26.12.1-trixie-slim > /dev/null 2>&1 || fail clean "removed the Node base image"
+./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
+
+[ "$failures" -eq 0 ] && echo "all passed"
+exit $((failures > 0))

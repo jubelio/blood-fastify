@@ -1,0 +1,43 @@
+# Driven by run.sh, which sets the variables and runs one server at a time.
+
+x-server: &server
+  labels: { blood-fastify.bench: "true" }
+  # Only loopback is needed: the load generator joins this network namespace.
+  network_mode: none
+  # The default profile blocks io_uring, which Blood's HTTP server uses.
+  security_opt: ["seccomp=${BENCH_SECCOMP:-unconfined}"]
+  environment: { WORKERS: "${WORKERS:-1}" }
+  stop_grace_period: 2s
+
+x-load: &load
+  image: blood-fastify-bench/load
+  labels: { blood-fastify.bench: "true" }
+  environment: { SERVER_CPUS: "${SERVER_CPUS:-0}" }
+  # `taskset` and not `cpuset`, which some runtimes ignore.
+  entrypoint: ["taskset", "-c", "${LOAD_CPUS:-0}", "node"]
+
+services:
+  blood:
+    <<: *server
+    image: blood-fastify-bench/blood
+    build: { context: .., dockerfile: benchmarks/Dockerfile, target: blood }
+    command: ["taskset", "-c", "${SERVER_CPUS:-0}", "/blood_server"]
+
+  fastify:
+    <<: *server
+    image: blood-fastify-bench/fastify
+    build: { context: .., dockerfile: benchmarks/Dockerfile, target: fastify }
+    command: ["taskset", "-c", "${SERVER_CPUS:-0}", "node", "server.js"]
+    # Stopping the container then stops the cluster workers too.
+    init: true
+
+  load-blood:
+    <<: *load
+    build: { context: .., dockerfile: benchmarks/Dockerfile, target: load }
+    network_mode: service:blood
+    pid: service:blood
+
+  load-fastify:
+    <<: *load
+    network_mode: service:fastify
+    pid: service:fastify
