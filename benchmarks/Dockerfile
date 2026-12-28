@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# Build from the repository root. See benchmarks/README.md.
+
+FROM debian:trixie-slim AS blood-toolchain
+ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.25
+# `blood build` links with Clang 16 or later.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) arch=x86_64; sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;; \
+      arm64) arch=arm64; sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;; \
+      *) echo "Blood has no Linux build for $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${arch}.tar.gz"; \
+    echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir /opt/blood; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood; \
+    rm /tmp/blood.tar.gz
+ENV PATH="/opt/blood:$PATH"
+
+# Only the lock and manifest, so that source changes do not fetch packages again.
+FROM blood-toolchain AS blood-packages
+WORKDIR /packages
+COPY package.blood package.lock ./
+RUN grep -q "refs/tags/v${BLOOD_VERSION}\"" package.lock \
+ || { echo "package.lock does not use Blood ${BLOOD_VERSION}; update BLOOD_VERSION and its checksums" >&2; exit 1; }
+RUN blood pkg fetch
+
+FROM blood-packages AS blood-build
+WORKDIR /src
+COPY . .
+RUN blood --frozen build blood_server.main --release -o /blood_server
+
+FROM debian:trixie-slim AS blood
+COPY --from=blood-build /blood_server /blood_server
+USER nobody
+CMD ["/blood_server"]

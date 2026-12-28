@@ -1,0 +1,11 @@
+Package {
+    name: "blood_server"
+    entry: "blood_server.main"
+    deps: [
+        Dep {
+            name: "blood_fastify"
+            source: .Path { path: "../.." }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

@@ -1,0 +1,108 @@
+namespace blood_server
+
+// The same routes as `fastify_server`, so the two can be compared.
+
+@derive(std.Json)
+pub struct Payload { pub hello: str }
+
+priv fn hello(mut _request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.send(Payload { hello: "world" })
+}
+
+priv fn echo(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.send(request.body_as<Payload>()?)
+}
+
+/// Stands in for a handler that waits on I/O. It blocks its worker.
+pub layer SlowHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, std.sys.Clock } {
+    fn has(id: str) -> bool { id == "blood_server/slow" || blood_fastify.Handlers.has(id) }
+    fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+        if id == "blood_server/slow" {
+            std.sys.Clock.sleep(std.time.millis(50))
+            return reply.send(Payload { hello: "world" })
+        }
+        blood_fastify.Handlers.run(id, mut request, mut reply)
+    }
+    ..
+}
+
+pub layer Benchmark: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+        app.get("/", .Fn(hello))?
+        app.post("/", .Fn(echo))?
+        app.get("/slow", .Service("blood_server/slow"))
+    }
+}
+
+priv fn worker_count(text: Option<str>) -> Option<u64> {
+    let .Some(digits) = text else { return .None }
+    let count = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if count == 0 { .None } else { .Some(count) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, SlowHandlers, Benchmark } {
+        // `serve` would read 0 as one worker per CPU, so a bad value must not get there.
+        let .Some(workers) = worker_count(std.sys.Env.var("WORKERS")) else {
+            std.sys.Stdio.eprintln("set WORKERS to a positive number")
+            return 1
+        }
+        match blood_fastify.serve(blood_fastify.ListenOptions { port: 3000u16, workers: workers }) {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("${error.code}: ${error.message}")
+                1
+            }
+        }
+    }
+}
+
+/// The reply to one request, as "status body".
+priv fn reply_to(method: str, path: str, body: str) -> str needs { blood_fastify.Handlers, blood_fastify.Application } {
+    let app = blood_fastify.fastify()
+    assert blood_fastify.Application.build(mut app).is_ok()
+    let options = blood_fastify.InjectOptions.new(method, path)
+    if !body.is_empty() {
+        options.headers.push(blood_fastify.Header { name: "content-type", value: "application/json" })
+        options.body = std.bytes.of_str(body)
+    }
+    let reply = app.inject(options)
+    let text = "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+    assert blood_fastify.Fastify.close(move app).is_ok()
+    text
+}
+
+test "GET answers hello world" {
+    provide { blood_fastify.Handlers.Empty, Benchmark } {
+        assert reply_to("GET", "/", "") == "200 {\"hello\":\"world\"}"
+    }
+}
+
+test "POST echoes the body" {
+    provide { blood_fastify.Handlers.Empty, Benchmark } {
+        assert reply_to("POST", "/", "{\"hello\":\"ada\"}") == "200 {\"hello\":\"ada\"}"
+    }
+}
+
+test "POST refuses a body without hello" {
+    provide { blood_fastify.Handlers.Empty, Benchmark } {
+        assert reply_to("POST", "/", "{}").starts_with("400 ")
+    }
+}
+
+test "slow waits 50 ms on the clock" {
+    provide { std.sys.Clock.Test, blood_fastify.Handlers.Empty, SlowHandlers, Benchmark } {
+        assert reply_to("GET", "/slow", "") == "200 {\"hello\":\"world\"}"
+        assert std.sys.Clock.TestControl.reading() == 50000000
+    }
+}
+
+test "WORKERS must be a positive number" {
+    assert worker_count(.Some("4")) is .Some(count) && count == 4
+    assert worker_count(.Some("0")).is_none()
+    assert worker_count(.Some("many")).is_none()
+    assert worker_count(.None).is_none()
+}
