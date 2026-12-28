@@ -115,6 +115,7 @@ curl http://127.0.0.1:3000/hello/ada
   [threading](docs.md#threading-model).
 - [examples/](examples/README.md): small apps to run or copy as a starting point.
 - [fixtures/](fixtures): three independent packages used as an integration test.
+- [benchmarks/](benchmarks/README.md): compare it with Node Fastify, in Docker.
 
 ## Development
 
