@@ -165,7 +165,7 @@ pub fn Fastify.server(app: Fastify) -> Server
 | Registration | Instances | Read with | Use for |
 |---|---|---|---|
 | `decorate` | one per worker | `with`, `with_mut`, `require` | buffers, local counters, plain settings |
-| `decorateShared` | one per process | `with_shared` | configuration, atomics, thread-safe pools |
+| `decorateShared` | one per process | `with_shared` | configuration, atomics |
 | `decorateLocked` | one per process, in a mutex | `with_locked` | shared state that must change and cannot use atomics |
 
 All accessors are `Server` methods taking `(key) { value => ... }` and return
@@ -173,7 +173,9 @@ All accessors are `Server` methods taking `(key) { value => ... }` and return
 `require` clones a per-worker value.
 
 - `init` runs once, in the primary build. Expensive or one-time work, such as
-  opening a pool, belongs there and may use services.
+  reading a file, belongs there and may use services.
+- Decorations cannot hold `linear` values, so a connection pool belongs in a
+  service layer (corrected after the database pool spike).
 - The primary holds each shared value as `std.sync.Shared<T>` (or
   `Shared<Mutex<T>>`) in a cross-thread box. Each worker copies the handle once
   while building, into its own box. Requests never touch the cross-thread box.
@@ -441,7 +443,9 @@ convention. It is part of the public interface.
 
 | Limitation | What to do |
 |---|---|
-| Handlers are synchronous. A slow one blocks every other connection on its worker. | Keep handlers short, set timeouts on I/O, and allow more workers for blocking work. |
+| Handlers are synchronous. A slow one blocks every other connection on its worker. | Keep handlers short and set timeouts on I/O. Raising `workers` makes this rarer but does not remove it: connections can still land on a busy worker. |
+| `pkg/pg` has no timeout for a query once connected. A frozen database holds the worker until it answers. | Set `statement_timeout` for slow queries, and add a read deadline for a server that stops answering. See "Connection pools" in `docs.md`. |
+| A trap in a handler, such as an out-of-range index, ends the whole process with status 101. | Use operations that return errors for request data, and run the server under a supervisor that restarts it. |
 | Shared values must be `Portable` and `Shareable`; locked values must be `Portable`. | The compiler checks this. Use atomics or `decorateLocked` for changing state. |
 | A mutex used by every request gets slower as threads are added. | Use atomics, or per-worker values combined later. Never do I/O in `with_locked`. |
 | Per-worker values differ between workers. | Never use `decorate` for sessions, rate limits, or caches that must agree. |

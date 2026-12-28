@@ -215,7 +215,7 @@ priv fn count_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify
 | Register with | Copies | Read with | Use for |
 |---|---|---|---|
 | `decorate` | one per worker | `with`, `with_mut`, `require` | buffers, local counters, plain settings |
-| `decorateShared` | one per process | `with_shared` | configuration, atomics, thread-safe pools |
+| `decorateShared` | one per process | `with_shared` | configuration, atomics |
 | `decorateLocked` | one per process, in a mutex | `with_locked` | shared state that must change and cannot use atomics |
 
 A callback borrows the value; `require` returns a clone. The key carries the
@@ -224,6 +224,9 @@ registered is checked when the code runs.
 
 If the result type of a callback cannot be inferred, annotate it:
 `let n: u64 = server.with(key) { v => v.n }?`.
+
+Decorations cannot hold `linear` values, such as `pg.Conn`. Keep connections in a
+service layer: see [Connection pools](#connection-pools).
 
 ## Lifecycle
 
@@ -544,8 +547,28 @@ pub layer App: blood_fastify.Application {
 The application provides every plugin's layers, inner ones last:
 `provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, pg.Db.Live, pg.PgHandlers, AppHandlers, App }`.
 
-A plugin function can use services too, for example to open a pool. Wrap it when
+A plugin function can use services too, for example to read a file. Wrap it when
 registering: `app.registerInline({ a, o => pg.plugin(mut a, o) }, options)`.
+
+### Connection pools
+
+A connection pool belongs in the plugin's service layer, not in a decoration. The
+compiler refuses to store a `pkg/pg` connection, or a pool of them, in any
+decoration. One layer serves all workers, so the pool is shared.
+
+- **Hold the connections in a `std.sync.Channel`.** Take one with `recv_timeout`,
+  send it back after the query, and answer 503 when the wait runs out. Close them
+  all in a layer `defer`.
+- **Size it to the number of workers at most.** A worker runs one handler at a
+  time, so with one connection per handler, extra connections are never used.
+- **Replace broken connections.** `check_idle` before use catches those that
+  closed while idle. A query can still fail if its connection drops during it.
+- **Limit every wait.** `statement_timeout` stops slow queries. It cannot help
+  when the server stops answering, which needs a read deadline.
+
+The [spike report](docs/reports/2026-12-28-slow-handlers-and-database-pool-spike.md)
+has a prototype pool and read deadline for `pkg/pg`, with measurements. They are
+not part of this package.
 
 ## Threading model
 
@@ -599,10 +622,10 @@ if std.sys.Clock.now() % 2 == 0 {
 **3. Put one-time work inside `decorateShared` or `decorateLocked`.** Code
 elsewhere in the plugin repeats for every worker.
 
-<!-- source: none (wrong: opens one pool per worker, plus one) -->
+<!-- source: none (wrong: reads the file once per worker, plus once) -->
 ```blood
-let pool = open_pool()?
-app.decorate(pool_key(), pool)?
+let limits = read_limits("limits.json")?
+app.decorate(limits_key(), limits)?
 ```
 
 The correct form runs the initializer once:
@@ -740,7 +763,9 @@ priv fn report_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastif
 
 | Limitation | What to do |
 |---|---|
-| Handlers are synchronous. A slow one blocks every other connection on its worker. | Keep handlers short, set timeouts on I/O, and allow more workers for blocking work. |
+| Handlers are synchronous. A slow one blocks every other connection on its worker. | Keep handlers short and set timeouts on I/O. Raising `workers` makes this rarer but does not remove it: connections can still land on a busy worker. |
+| `pkg/pg` has no timeout for a query once connected. A frozen database holds the worker until it answers. | Set `statement_timeout` for slow queries, and add a read deadline for a server that stops answering. See [Connection pools](#connection-pools). |
+| A trap in a handler, such as an out-of-range index, ends the whole process with status 101. | Use operations that return errors for request data, and run the server under a supervisor that restarts it. |
 | Shared values must be `Portable` and `Shareable`; locked values must be `Portable`. | The compiler checks this. Use atomics or `decorateLocked` for changing state. |
 | A mutex used by every request gets slower as threads are added. | Use atomics, or per-worker values combined later. Never do I/O in `with_locked`. |
 | Per-worker values differ between workers. | Never use `decorate` for sessions, rate limits, or caches that must agree. |
@@ -794,10 +819,10 @@ These are prototype measurements, not framework benchmarks. See the
 
 These have no test yet, so do not rely on them:
 
-- a real database pool
+- a real database pool (it worked in a spike, but this repository has no test for it)
 - long-running load
 - uneven connection distribution
-- a worker trapping (crashing)
+- recovery after a worker traps, which needs a supervisor
 
 ## Error codes
 
