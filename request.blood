@@ -1,0 +1,74 @@
+namespace blood_fastify
+
+/// One request. Only the framework creates and releases these.
+pub linear struct Request {
+    pub method: str
+    pub path: str
+    pub params: Vec<PathParam>
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    /// Decorations of the scope that handles this request.
+    pub server: Server
+    priv locals: Server
+    priv owned: Vec<OwnedDecorator>
+}
+
+priv fn request_new(options: InjectOptions, params: Vec<PathParam>, server: Server) -> Request {
+    Request {
+        method: options.method.clone(),
+        path: options.path.clone(),
+        params: params.clone(),
+        headers: options.headers.clone(),
+        body: options.body.clone(),
+        server: server.clone(),
+        locals: server_new(),
+        owned: Vec.new_linear<OwnedDecorator>(),
+    }
+}
+
+/// Release the request's own decorations.
+priv fn request_release(move request: Request) {
+    let Request { owned, .. } = move request
+    release_all(move owned)
+}
+
+/// The value of the path parameter `name`.
+pub fn Request.param(request: Request, name: str) -> Option<str> {
+    for param in request.params {
+        if param.name == name {
+            return .Some(param.value.clone())
+        }
+    }
+    .None
+}
+
+/// The first header called `name`, ignoring ASCII case.
+pub fn Request.header(request: Request, name: str) -> Option<str> {
+    for header in request.headers {
+        if std.text.eq_ignore_ascii_case(header.name, name) {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+/// Attach a value to this request, for later hooks and the handler.
+pub fn Request.decorate<T: std.Storable>(mut request: Request, key: DecoratorKey<T>, move value: T) -> Result<(), FastifyError> {
+    put_worker(mut request.locals, mut request.owned, key, move value)
+}
+
+pub fn Request.has<T>(request: Request, key: DecoratorKey<T>) -> bool {
+    request.locals.has(key)
+}
+
+pub fn Request.with<T: std.Storable, R>(request: Request, key: DecoratorKey<T>, f: |T| -> R from { f }) -> Result<R, FastifyError> {
+    request.locals.with(key, f)
+}
+
+pub fn Request.with_mut<T: std.Storable, R>(request: Request, key: DecoratorKey<T>, f: |mut T| -> R from { f }) -> Result<R, FastifyError> {
+    request.locals.with_mut(key, f)
+}
+
+pub fn Request.require<T: std.Storable + std.Clone>(request: Request, key: DecoratorKey<T>) -> Result<T, FastifyError> {
+    request.locals.require(key)
+}

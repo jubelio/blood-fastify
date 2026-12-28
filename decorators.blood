@@ -1,0 +1,154 @@
+namespace blood_fastify
+
+/// Names a decoration and fixes its type. Packages export functions returning these.
+pub struct DecoratorKey<T> {
+    priv name: str
+}
+
+/// `name` must look like `package/name`, so independent packages do not collide.
+pub fn decorator_key<T>(name: str) -> DecoratorKey<T> {
+    DecoratorKey { name: name.clone() }
+}
+
+priv struct DecoratorEntry {
+    name: str
+    raw: u64
+}
+
+/// The decorations visible to a scope or request. Holds handles, never ownership.
+pub struct Server {
+    priv entries: Vec<DecoratorEntry>
+}
+
+/// Owns one box. `drop_fn` knows the type that `raw` was created with.
+priv linear struct OwnedDecorator {
+    raw: u64
+    drop_fn: fn(u64) -> ()
+}
+
+priv fn server_new() -> Server {
+    Server { entries: [] }
+}
+
+priv fn Server.find(server: Server, name: str) -> Option<DecoratorEntry> {
+    for entry in server.entries {
+        if entry.name == name {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a decoration with this key's name is visible. Does not check its type.
+pub fn Server.has<T>(server: Server, key: DecoratorKey<T>) -> bool {
+    server.find(key.name).is_some()
+}
+
+/// Read a per-worker decoration in place.
+pub fn Server.with<T: std.Storable, R>(server: Server, key: DecoratorKey<T>, f: |T| -> R from { f }) -> Result<R, FastifyError> {
+    let .Some(entry) = server.find(key.name) else {
+        return .Err(missing_error(key.name))
+    }
+    let result = std.hot.try_with_box<T, R>(entry.raw, f)
+    match move result {
+        .Some(value) => .Ok(value)
+        .None => .Err(borrow_error<T>(entry.raw, key.name))
+    }
+}
+
+/// Change a per-worker decoration in place.
+pub fn Server.with_mut<T: std.Storable, R>(server: Server, key: DecoratorKey<T>, f: |mut T| -> R from { f }) -> Result<R, FastifyError> {
+    let .Some(entry) = server.find(key.name) else {
+        return .Err(missing_error(key.name))
+    }
+    let result = std.hot.try_with_box_mut<T, R>(entry.raw, f)
+    match move result {
+        .Some(value) => .Ok(value)
+        .None => .Err(borrow_error<T>(entry.raw, key.name))
+    }
+}
+
+/// Copy a per-worker decoration out. Prefer `with` for anything large.
+pub fn Server.require<T: std.Storable + std.Clone>(server: Server, key: DecoratorKey<T>) -> Result<T, FastifyError> {
+    let .Some(entry) = server.find(key.name) else {
+        return .Err(missing_error(key.name))
+    }
+    match std.hot.try_box_claim<T>(entry.raw) {
+        .Claimed(value) => {
+            let copy = value.clone()
+            std.hot.box_put<T>(entry.raw, move value)
+            .Ok(move copy)
+        }
+        .Busy => .Err(busy_error(key.name))
+        .Invalid => .Err(type_error(key.name))
+    }
+}
+
+priv fn missing_error(name: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_DEC_MISSING", "decoration '$name' is not registered")
+}
+
+/// Explain why a box could not be borrowed.
+priv fn borrow_error<T: std.Storable + ?Discard>(raw: u64, name: str) -> FastifyError {
+    match std.hot.try_box_claim<T>(raw) {
+        .Claimed(value) => {
+            std.hot.box_put<T>(raw, move value)
+            busy_error(name)
+        }
+        .Busy => busy_error(name)
+        .Invalid => type_error(name)
+    }
+}
+
+priv fn busy_error(name: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_DEC_IN_USE", "decoration '$name' is already borrowed")
+}
+
+priv fn type_error(name: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_DEC_TYPE", "decoration '$name' has another type or was released")
+}
+
+priv fn valid_name(name: str) -> bool {
+    let parts = name.split("/")
+    parts.len() >= 2 && !parts[0].is_empty() && !parts[parts.len() - 1].is_empty()
+}
+
+/// Why `name` cannot be added to `server`, if it cannot.
+priv fn name_error(server: Server, name: str) -> Option<FastifyError> {
+    if !valid_name(name) {
+        return .Some(fastify_error(500, "FST_ERR_DEC_INVALID_NAME", "decoration name '$name' must look like 'package/name'"))
+    }
+    if server.find(name).is_some() {
+        return .Some(fastify_error(500, "FST_ERR_DEC_ALREADY_PRESENT", "decoration '$name' is already registered"))
+    }
+    .None
+}
+
+/// Box `value`, make it visible in `server`, and record ownership in `owned`.
+priv fn put_worker<T: std.Storable>(mut server: Server, mut owned: Vec<OwnedDecorator>, key: DecoratorKey<T>, move value: T) -> Result<(), FastifyError> {
+    if name_error(server, key.name) is .Some(error) {
+        return .Err(error)
+    }
+    match std.hot.try_box_new<T>(move value) {
+        .Ok(raw) => {
+            server.entries.push(DecoratorEntry { name: key.name.clone(), raw: raw })
+            owned.push_linear(OwnedDecorator { raw: raw, drop_fn: { r => std.hot.box_drop<T>(r) } })
+            .Ok(())
+        }
+        .Err(_) => .Err(box_error(key.name))
+    }
+}
+
+priv fn box_error(name: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_DEC_BOX", "no room to store decoration '$name'")
+}
+
+priv fn release_decorator(move decorator: OwnedDecorator) {
+    let OwnedDecorator { raw, drop_fn } = move decorator
+    drop_fn(raw)
+}
+
+/// Release every box in `owned`.
+priv fn release_all(move owned: Vec<OwnedDecorator>) {
+    owned.drain_with { move decorator => release_decorator(move decorator) }
+}

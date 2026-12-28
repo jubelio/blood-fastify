@@ -1,0 +1,135 @@
+namespace blood_fastify
+
+@derive(Copy)
+priv struct Counter { n: u64 }
+
+priv fn counter_key() -> DecoratorKey<Counter> { decorator_key("test/counter") }
+
+priv fn code_of<T>(result: Result<T, FastifyError>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(error) => error.code.clone()
+    }
+}
+
+/// A server holding one counter, with the ownership record to release.
+priv linear struct Fixture { server: Server, owned: Vec<OwnedDecorator> }
+
+priv fn fixture(n: u64) -> Fixture {
+    let server = server_new()
+    let owned = Vec.new_linear<OwnedDecorator>()
+    let stored = put_worker(mut server, mut owned, counter_key(), Counter { n: n })
+    assert stored.is_ok()
+    Fixture { server: server, owned: owned }
+}
+
+priv fn Fixture.finish(move fixture: Fixture) {
+    let Fixture { owned, .. } = move fixture
+    release_all(move owned)
+}
+
+test "changes made through with_mut persist" {
+    let f = fixture(7)
+    let _ = f.server.with_mut(counter_key()) { c => c.n += 1 }
+    let seen: Result<u64, FastifyError> = f.server.with(counter_key()) { c => c.n }
+    assert seen.ok() == .Some(8)
+    Fixture.finish(move f)
+}
+
+test "require returns an independent copy" {
+    let f = fixture(7)
+    match f.server.require(counter_key()) {
+        .Ok(value) => {
+            let copy = value
+            copy.n = 100
+            assert copy.n == 100
+        }
+        .Err(_) => { assert false }
+    }
+    let seen: Result<u64, FastifyError> = f.server.with(counter_key()) { c => c.n }
+    assert seen.ok() == .Some(7)
+    Fixture.finish(move f)
+}
+
+test "missing decorations are reported" {
+    let server = server_new()
+    assert !server.has(counter_key())
+    assert code_of(server.require(counter_key())) == "FST_ERR_DEC_MISSING"
+}
+
+test "a visible name cannot be decorated again" {
+    let f = fixture(1)
+    let again = put_worker(mut f.server, mut f.owned, counter_key(), Counter { n: 2 })
+    assert code_of(again) == "FST_ERR_DEC_ALREADY_PRESENT"
+    let seen: Result<u64, FastifyError> = f.server.with(counter_key()) { c => c.n }
+    assert seen.ok() == .Some(1)
+    Fixture.finish(move f)
+}
+
+test "a key with the wrong type is an error" {
+    let f = fixture(1)
+    let wrong: DecoratorKey<u64> = decorator_key("test/counter")
+    assert code_of(f.server.require(wrong)) == "FST_ERR_DEC_TYPE"
+    Fixture.finish(move f)
+}
+
+priv fn nested_borrow_code(server: Server) -> str {
+    let nested: Result<str, FastifyError> = server.with(counter_key()) { _ => code_of(server.require(counter_key())) }
+    match move nested {
+        .Ok(code) => code
+        .Err(error) => error.code.clone()
+    }
+}
+
+test "borrowing a key inside its own callback is an error" {
+    let f = fixture(1)
+    assert nested_borrow_code(f.server) == "FST_ERR_DEC_IN_USE"
+    Fixture.finish(move f)
+}
+
+test "names need a package prefix" {
+    let server = server_new()
+    let owned = Vec.new_linear<OwnedDecorator>()
+    for name in ["counter", "/counter", "pkg/", ""] {
+        let key: DecoratorKey<Counter> = decorator_key(name)
+        let result = put_worker(mut server, mut owned, key, Counter { n: 1 })
+        assert code_of(result) == "FST_ERR_DEC_INVALID_NAME"
+    }
+    assert owned.len() == 0
+    release_all(move owned)
+}
+
+test "request decorations are separate from the server's" {
+    let f = fixture(1)
+    let request = request_new(InjectOptions.new("GET", "/"), [], f.server)
+    assert !request.has(counter_key())
+    assert request.decorate(counter_key(), Counter { n: 50 }).is_ok()
+    let _ = request.with_mut(counter_key()) { c => c.n += 1 }
+    let local: Result<u64, FastifyError> = request.with(counter_key()) { c => c.n }
+    let app: Result<u64, FastifyError> = request.server.with(counter_key()) { c => c.n }
+    assert local.ok() == .Some(51)
+    assert app.ok() == .Some(1)
+    request_release(move request)
+    Fixture.finish(move f)
+}
+
+test "released boxes can be reused beyond the process limit" {
+    let server = server_new()
+    for i in 0..70000 {
+        let request = request_new(InjectOptions.new("GET", "/"), [], server)
+        assert request.decorate(counter_key(), Counter { n: i }).is_ok()
+        request_release(move request)
+    }
+}
+
+test "request params and headers are looked up by name" {
+    let options = InjectOptions.new("GET", "/users/42")
+    options.headers.push(Header { name: "X-Id", value: "a" })
+    options.headers.push(Header { name: "x-id", value: "b" })
+    let request = request_new(options, [PathParam { name: "id", value: "42" }], server_new())
+    assert request.param("id") == .Some("42")
+    assert request.param("other").is_none()
+    assert request.header("x-ID") == .Some("a")
+    assert request.header("other").is_none()
+    request_release(move request)
+}
