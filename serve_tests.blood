@@ -1,0 +1,139 @@
+namespace blood_fastify
+
+/// Counts requests in a shared decoration, and logs its lifetime to stderr.
+/// `mode`: 0 good, 1 build fails, 2 unserved handler id, 3 only workers fail to build.
+priv layer CountingApp(mode: u64): Application needs { std.sys.Stdio } {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> {
+        if mode == 1 {
+            return .Err(boom("BUILD"))
+        }
+        if mode == 3 && !app.decorations.primary {
+            return .Err(boom("WORKER"))
+        }
+        app.decorateShared(hits_key()) { =>
+            std.sys.Stdio.eprintln("init")
+            new_hits()
+        }?
+        app.addHook(.OnClose(.Service("log/close")))
+        app.addHook(.OnSharedClose(.Service("log/shared")))
+        if mode == 2 {
+            app.get("/missing", .Service("gone/x"))?
+        }
+        app.get("/hit", .Fn(count_hit))
+    }
+}
+
+priv fn count_hit(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    let n = q.server.with_shared(hits_key()) { h => h.count.fetch_add(1u64, .Relaxed) }?
+    let _ = n
+    r.header("x-served", "yes")
+    r.send_text("hit ${q.query}")
+}
+
+priv layer LogHandlers: Handlers needs { Handlers, std.sys.Stdio } {
+    fn has(id: str) -> bool { id.starts_with("log/") || Handlers.has(id) }
+    fn close(id: str, server: Server) -> Result<(), FastifyError> {
+        let hits = server.with_shared(hits_key()) { h => h.count.load(.Relaxed) }?
+        if id == "log/shared" { std.sys.Stdio.eprintln("shared $hits") } else { std.sys.Stdio.eprintln("close") }
+        .Ok(())
+    }
+    ..
+}
+
+/// One request over a new connection; retries while the server starts.
+priv fn fetch(port: u16, query: str) -> bool needs { http.Client, std.tasks.Tasks } {
+    for _ in 0..200 {
+        let answer = try {
+            let response = http.Client.get("http://127.0.0.1:$port/hit?$query")?
+            response.status == 200 && response.body == std.bytes.of_str("hit $query") && response.header("x-served") == .Some("yes")
+        }
+        match answer {
+            .Ok(good) => { return good }
+            .Err(_) => { std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => return false } }
+        }
+    }
+    false
+}
+
+/// Serve, send `count` requests from 8 tasks, stop; the log lines, sorted, or the error code.
+priv fn serve_and_count(mode: u64, port: u16, workers: u64, count: u64) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let options = ListenOptions { port: port, workers: workers, drain_ms: 200 }
+    provide { Handlers.Empty, LogHandlers, CountingApp(mode), http.LiteralLookup, http.ClientFetch(local) } {
+        if count == 0 {
+            return code_of(listen(options, stop))
+        }
+        scope {
+            let server = fork { code_of(listen(options, stop)) }
+            let ids: Vec<u64> = []
+            for i in 0..count { ids.push(i) }
+            let answers = std.tasks.par_map(ids) { i => fetch(port, "$i") }
+            stop.store(true, .Release)
+            let code = std.tasks.Task.join_ok(move server)
+            let good: u64 = 0
+            for answer in answers { if answer { good += 1 } }
+            "good=$good code=$code"
+        }
+    }
+}
+
+priv fn log_lines(log: str) -> str {
+    let lines = log.trim().lines()
+    lines.sort()
+    std.text.join(lines, ",")
+}
+
+test "one worker serves over a socket and shuts down in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert serve_and_count(0, 18471u16, 1, 40) == "good=40 code="
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log_lines(log) == "close,close,init,shared 40"
+            assert log.trim().ends_with("shared 40")
+        }
+    }
+}
+
+test "four workers share one value and each closes once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert serve_and_count(0, 18472u16, 4, 400) == "good=400 code="
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log_lines(log) == "close,close,close,close,close,init,shared 400"
+            assert log.trim().ends_with("shared 400")
+        }
+    }
+}
+
+test "startup problems are returned before serving" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert serve_and_count(1, 18473u16, 2, 0) == "BUILD"
+            assert serve_and_count(2, 18473u16, 2, 0) == "FST_ERR_HANDLER_MISSING"
+            // The failed app's hooks still ran, on the primary only.
+            assert log_lines(std.sys.Stdio.Capture.stderr_text()?) == "close,init,shared 0"
+        }
+    }
+}
+
+test "a failing worker stops the others and its error is returned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert serve_and_count(3, 18474u16, 3, 0) == "WORKER"
+        }
+    }
+}
+
+test "a port already in use is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let taken = http.listen(18475u16)?
+            let one = serve_and_count(0, 18475u16, 1, 0)
+            let many = serve_and_count(0, 18475u16, 3, 0)
+            std.sys.Net.close_quiet(move taken)
+            assert one == "FST_ERR_LISTEN"
+            assert many == "FST_ERR_LISTEN"
+        }
+    }
+}

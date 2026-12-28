@@ -1,0 +1,82 @@
+namespace blood_fastify
+
+/// Builds the application. `listen` calls it once for the primary app and once
+/// per worker, on that worker's thread. It must register the same things each time.
+pub shareable service Application {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> from {};
+}
+
+@derive(Copy)
+pub struct ListenOptions {
+    /// IPv4 address in host byte order. Use `http.ANY_ADDR` for every interface.
+    pub addr: u32 = http.LOOPBACK
+    pub port: u16
+    /// Worker threads; 0 means one per available CPU.
+    pub workers: u64 = 0
+    /// How long open connections may take to finish after `stop`.
+    pub drain_ms: u64 = 5000
+}
+
+/// How often an idle worker checks `stop`.
+priv const STOP_POLL_MS: u64 = 50
+
+/// Serve until `stop` is true, or until a worker fails, which sets `stop`.
+/// Returns the first error after every worker has finished.
+pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let primary = fastify()
+    let started = start_primary(mut primary)
+    if started is .Err(error) {
+        // The startup error is the useful one.
+        let _ = Fastify.close(move primary)
+        return .Err(error)
+    }
+    let view = shared_view(primary.decorations)
+    let count = if options.workers == 0 { std.tasks.Tasks.width() } else { options.workers }
+    let ids: Vec<u64> = []
+    for id in 0..count { ids.push(id) }
+    let results = std.tasks.par_map(ids) { _ => run_worker(options, count, view, stop) }
+    let first: Option<FastifyError> = .None
+    for result in results {
+        if first.is_none() && result is .Err(error) {
+            first = .Some(error.clone())
+        }
+    }
+    // Shared values go last, once no worker can be using them.
+    let closed = Fastify.close(move primary)
+    match move first {
+        .Some(error) => .Err(error)
+        .None => closed
+    }
+}
+
+priv fn start_primary(mut primary: Fastify) -> Result<(), FastifyError> needs { Application, Handlers } {
+    Application.build(mut primary)?
+    primary.ready()
+}
+
+priv fn run_worker(options: ListenOptions, count: u64, view: SharedView, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let app = app_with(decorations_worker(view))
+    let built = Application.build(mut app)
+    let served = if built.is_ok() { serve_worker(app, options, count, stop) } else { built }
+    if served.is_err() {
+        stop.store(true, .Release)
+    }
+    let closed = Fastify.close(move app)
+    if served.is_err() { served } else { closed }
+}
+
+priv fn serve_worker(app: Fastify, options: ListenOptions, count: u64, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Handlers, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { HttpApp(app) } {
+        try {
+            // One worker takes the port exclusively; several share it.
+            let listener = if count == 1 { http.listen_on(options.addr, options.port)? } else { http.listen_reuseport_on(options.addr, options.port)? }
+            defer std.sys.Net.close_quiet(move listener)
+            let settings = http.ServeOptions { tick_ms: .Some(STOP_POLL_MS), drain_ms: options.drain_ms }
+            http.serve_on(listener, settings) { _ => if stop.load(.Acquire) { .Stop } else { .Continue } }?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(fastify_error(500, "FST_ERR_LISTEN", "port ${options.port}: $kind"))
+            conflict => .Err(fastify_error(500, "FST_ERR_LISTEN", "pkg/http refused the adapter: $conflict"))
+        }
+    }
+}
