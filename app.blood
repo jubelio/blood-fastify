@@ -1,0 +1,286 @@
+namespace blood_fastify
+
+/// A route with everything it saw when it was registered.
+priv struct Route {
+    method: str
+    path: str
+    segments: Vec<str>
+    handler: RequestTarget
+    hooks: Vec<Hook>
+    error_handlers: Vec<ErrorTarget>
+    server: Server
+}
+
+/// Answers unmatched requests under `prefix`.
+priv struct NotFoundEntry {
+    prefix: str
+    handler: RequestTarget
+    hooks: Vec<Hook>
+    error_handlers: Vec<ErrorTarget>
+    server: Server
+}
+
+/// An application, or one plugin's scope while it registers.
+///
+/// It is `linear`: every app must be closed, exactly once.
+pub linear struct Fastify {
+    priv prefix: str
+    priv hooks: Vec<Hook>
+    /// From outermost to innermost scope.
+    priv error_handlers: Vec<ErrorTarget>
+    priv decorations: Decorations
+    priv routes: Vec<Route>
+    priv not_found: Vec<NotFoundEntry>
+    priv close_hooks: CloseHooks
+    priv shared_close_hooks: CloseHooks
+}
+
+pub struct RouteOptions {
+    pub method: str
+    pub path: str
+    pub handler: RequestTarget
+    /// Run after the scope's hooks of the same stage.
+    pub hooks: Vec<Hook>
+}
+
+/// A standalone application. Use `inject` to send it requests.
+pub fn fastify() -> Fastify {
+    app_with(decorations_primary())
+}
+
+priv fn app_with(move decorations: Decorations) -> Fastify {
+    Fastify {
+        prefix: "",
+        hooks: [],
+        error_handlers: [],
+        decorations: move decorations,
+        routes: [],
+        not_found: [],
+        close_hooks: close_hooks_new(),
+        shared_close_hooks: close_hooks_new(),
+    }
+}
+
+/// The decorations visible here, for plugins that read another package's values.
+pub fn Fastify.server(app: Fastify) -> Server {
+    app.decorations.server.clone()
+}
+
+/// Store a value for this app instance. With `listen`, each worker has its own.
+pub fn Fastify.decorate<T: std.Storable>(mut app: Fastify, key: DecoratorKey<T>, move value: T) -> Result<(), FastifyError> {
+    put_worker(mut app.decorations.server, mut app.decorations.owned, key, move value)
+}
+
+/// Store one value for the whole process. `init` runs once, however many workers there are.
+pub fn Fastify.decorateShared<T: std.Storable + std.Portable + std.Shareable>(mut app: Fastify, key: DecoratorKey<T>, init: () -> T) -> Result<(), FastifyError> {
+    put_shared(mut app.decorations, key, init)
+}
+
+/// Like `decorateShared`, behind a mutex, for values that must change.
+pub fn Fastify.decorateLocked<T: std.Storable + std.Portable>(mut app: Fastify, key: DecoratorKey<T>, init: () -> T) -> Result<(), FastifyError> {
+    put_locked(mut app.decorations, key, init)
+}
+
+pub fn Fastify.hasDecorator<T>(app: Fastify, key: DecoratorKey<T>) -> bool {
+    app.decorations.server.has(key)
+}
+
+/// Fail unless `key` is visible. Plugins call this first for what they depend on.
+pub fn Fastify.requireDecorator<T>(app: Fastify, key: DecoratorKey<T>) -> Result<(), FastifyError> {
+    if app.hasDecorator(key) {
+        return .Ok(())
+    }
+    .Err(missing_error(key.name))
+}
+
+/// Add a hook for routes registered after it. Close hooks apply to the scope.
+pub fn Fastify.addHook(mut app: Fastify, hook: Hook) {
+    match hook {
+        .OnClose(target) => { app.close_hooks.own.push(target.clone()) }
+        .OnSharedClose(target) => { app.shared_close_hooks.own.push(target.clone()) }
+        _ => { app.hooks.push(hook.clone()) }
+    }
+}
+
+/// Answer errors from routes registered after this. An `Err` goes to the enclosing scope's handler.
+pub fn Fastify.setErrorHandler(mut app: Fastify, handler: ErrorTarget) {
+    app.error_handlers.push(handler.clone())
+}
+
+/// Answer unmatched requests under this scope's prefix, using the scope as it is now.
+pub fn Fastify.setNotFoundHandler(mut app: Fastify, handler: RequestTarget) -> Result<(), FastifyError> {
+    for entry in app.not_found {
+        if entry.prefix == app.prefix {
+            return .Err(fastify_error(500, "FST_ERR_NOT_FOUND_HANDLER_PRESENT", "prefix '${app.prefix}' already has a not-found handler"))
+        }
+    }
+    app.not_found.push(NotFoundEntry {
+        prefix: app.prefix.clone(),
+        handler: handler.clone(),
+        hooks: app.hooks.clone(),
+        error_handlers: app.error_handlers.clone(),
+        server: app.decorations.server.clone(),
+    })
+    .Ok(())
+}
+
+pub fn Fastify.route(mut app: Fastify, options: RouteOptions) -> Result<(), FastifyError> {
+    let path = join_path(app.prefix, options.path)
+    for route in app.routes {
+        if route.method == options.method && route.path == path {
+            return .Err(fastify_error(500, "FST_ERR_DUPLICATED_ROUTE", "route ${options.method} $path is already registered"))
+        }
+    }
+    let hooks = app.hooks.clone()
+    for hook in options.hooks {
+        match hook {
+            .OnClose(_) | .OnSharedClose(_) => {
+                return .Err(fastify_error(500, "FST_ERR_HOOK_INVALID", "close hooks belong to a scope, not to route ${options.method} $path"))
+            }
+            _ => { hooks.push(hook.clone()) }
+        }
+    }
+    app.routes.push(Route {
+        method: options.method.clone(),
+        path: path.clone(),
+        segments: path.split("/"),
+        handler: options.handler.clone(),
+        hooks: hooks,
+        error_handlers: app.error_handlers.clone(),
+        server: app.decorations.server.clone(),
+    })
+    .Ok(())
+}
+
+priv fn add_route(mut app: Fastify, method: str, path: str, handler: RequestTarget) -> Result<(), FastifyError> {
+    app.route(RouteOptions { method: method.clone(), path: path.clone(), handler: handler.clone(), hooks: [] })
+}
+
+pub fn Fastify.get(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "GET", path, handler) }
+pub fn Fastify.post(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "POST", path, handler) }
+pub fn Fastify.put(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "PUT", path, handler) }
+pub fn Fastify.patch(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "PATCH", path, handler) }
+pub fn Fastify.delete(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "DELETE", path, handler) }
+pub fn Fastify.head(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "HEAD", path, handler) }
+pub fn Fastify.options(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "OPTIONS", path, handler) }
+
+priv fn default_not_found(mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+    reply.code(404)
+    reply.send_text("not found")
+}
+
+priv fn run_request(options: InjectOptions, params: Vec<PathParam>, server: Server, hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>) -> Reply needs { Handlers } {
+    let request = request_new(options, params, server)
+    let reply = run_lifecycle(hooks, handler, error_handlers, mut request)
+    request_release(move request)
+    reply
+}
+
+/// Dispatch one request through the router and lifecycle. Always returns a sent reply.
+pub fn Fastify.inject(app: Fastify, options: InjectOptions) -> Reply needs { Handlers } {
+    let segments = options.path.split("/")
+    let best: Option<u64> = .None
+    let params: Vec<PathParam> = []
+    for i in 0..app.routes.len() {
+        if app.routes[i].method != options.method {
+            continue
+        }
+        if match_path(app.routes[i].segments, segments) is .Some(captured) {
+            let wins = match best {
+                .Some(current) => pattern_precedes(app.routes[i].segments, app.routes[current].segments)
+                .None => true
+            }
+            if wins {
+                best = .Some(i)
+                params = captured
+            }
+        }
+    }
+    if best is .Some(i) {
+        return run_request(options, params, app.routes[i].server, app.routes[i].hooks, app.routes[i].handler, app.routes[i].error_handlers)
+    }
+    inject_not_found(app, options, segments)
+}
+
+priv fn inject_not_found(app: Fastify, options: InjectOptions, segments: Vec<str>) -> Reply needs { Handlers } {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..app.not_found.len() {
+        let prefix_len = app.not_found[i].prefix.split("/").len()
+        if prefix_covers(app.not_found[i].prefix, segments) && (best.is_none() || prefix_len > longest) {
+            best = .Some(i)
+            longest = prefix_len
+        }
+    }
+    if best is .Some(i) {
+        return run_request(options, [], app.not_found[i].server, app.not_found[i].hooks, app.not_found[i].handler, app.not_found[i].error_handlers)
+    }
+    run_request(options, [], app.decorations.server, app.hooks, .Fn(default_not_found), app.error_handlers)
+}
+
+/// Fail if any `.Service` id has no provided layer. Worth calling in a test.
+pub fn Fastify.ready(app: Fastify) -> Result<(), FastifyError> needs { Handlers } {
+    let ids: Vec<str> = []
+    collect_ids(mut ids, app.hooks, app.error_handlers)
+    for route in app.routes {
+        if route.handler is .Service(id) { ids.push(id.clone()) }
+        collect_ids(mut ids, route.hooks, route.error_handlers)
+    }
+    for entry in app.not_found {
+        if entry.handler is .Service(id) { ids.push(id.clone()) }
+        collect_ids(mut ids, entry.hooks, entry.error_handlers)
+    }
+    collect_close_ids(mut ids, app.close_hooks)
+    collect_close_ids(mut ids, app.shared_close_hooks)
+    for id in ids {
+        if !Handlers.has(id) {
+            return .Err(handler_missing(id))
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_ids(mut ids: Vec<str>, hooks: Vec<Hook>, error_handlers: Vec<ErrorTarget>) {
+    for hook in hooks {
+        if hook_service_id(hook) is .Some(id) { ids.push(id) }
+    }
+    for handler in error_handlers {
+        if handler is .Service(id) { ids.push(id.clone()) }
+    }
+}
+
+priv fn hook_service_id(hook: Hook) -> Option<str> {
+    match hook {
+        .OnRequest(target) | .PreParsing(target) | .PreValidation(target) | .Validation(target) | .PreHandler(target) => if target is .Service(id) { .Some(id.clone()) } else { .None }
+        .PreSerialization(target) | .OnSend(target) => if target is .Service(id) { .Some(id.clone()) } else { .None }
+        .OnError(target) => if target is .Service(id) { .Some(id.clone()) } else { .None }
+        .OnResponse(target) => if target is .Service(id) { .Some(id.clone()) } else { .None }
+        .OnClose(target) | .OnSharedClose(target) => if target is .Service(id) { .Some(id.clone()) } else { .None }
+    }
+}
+
+/// Run the close hooks, release every decoration, and return the first error.
+/// Hooks keep running after an error.
+pub fn Fastify.close(move app: Fastify) -> Result<(), FastifyError> needs { Handlers } {
+    let Fastify { decorations, close_hooks, shared_close_hooks, .. } = move app
+    let first: Option<FastifyError> = .None
+    run_close(ordered_close(close_hooks, decorations.server), mut first)
+    if decorations.primary {
+        run_close(ordered_close(shared_close_hooks, decorations.server), mut first)
+    }
+    decorations_release(move decorations)
+    match move first {
+        .Some(error) => .Err(error)
+        .None => .Ok(())
+    }
+}
+
+priv fn run_close(entries: Vec<CloseEntry>, mut first: Option<FastifyError>) needs { Handlers } {
+    for entry in entries {
+        if call_close(entry.target, entry.server) is .Err(error) {
+            if first.is_none() {
+                first = .Some(error)
+            }
+        }
+    }
+}

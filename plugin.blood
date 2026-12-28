@@ -1,0 +1,115 @@
+namespace blood_fastify
+
+/// Options a plugin takes. `prefix` is put before every path the plugin registers.
+pub trait PluginOptions {
+    fn prefix(o: Self) -> str { "" }
+}
+
+@derive(Copy)
+pub struct NoOptions {}
+impl PluginOptions for NoOptions {}
+
+priv struct CloseEntry {
+    target: CloseTarget
+    /// The decorations of the scope that added the hook.
+    server: Server
+}
+
+/// A scope's close hooks, apart from those of finished child scopes.
+priv struct CloseHooks {
+    /// In registration order.
+    own: Vec<CloseTarget>
+    /// Already in the order they will run.
+    children: Vec<CloseEntry>
+}
+
+priv fn close_hooks_new() -> CloseHooks {
+    CloseHooks { own: [], children: [] }
+}
+
+/// The order to run: child scopes, then this scope's own hooks, latest first.
+priv fn ordered_close(hooks: CloseHooks, server: Server) -> Vec<CloseEntry> {
+    let result = hooks.children.clone()
+    for i in 0..hooks.own.len() {
+        result.push(CloseEntry { target: hooks.own[hooks.own.len() - 1 - i].clone(), server: server.clone() })
+    }
+    result
+}
+
+/// Add a finished child's hooks, before those of children finished earlier.
+priv fn adopt_close(mut parent: CloseHooks, child: CloseHooks, server: Server, inline: bool) {
+    let ordered = if inline { child.children.clone() } else { ordered_close(child, server) }
+    ordered.append_cloned(parent.children)
+    parent.children = ordered
+    if inline {
+        parent.own.append_cloned(child.own)
+    }
+}
+
+priv fn collect_close_ids(mut ids: Vec<str>, hooks: CloseHooks) {
+    for target in hooks.own {
+        if target is .Service(id) { ids.push(id.clone()) }
+    }
+    for entry in hooks.children {
+        if entry.target is .Service(id) { ids.push(id.clone()) }
+    }
+}
+
+/// Register a plugin in its own scope. Its hooks, decorations, and error handlers
+/// stay private. If it fails, nothing it did remains.
+///
+/// Pass a plugin that uses services as `{ a, o => plugin(mut a, o) }`.
+pub fn Fastify.register<O: PluginOptions>(mut app: Fastify, plugin: |mut Fastify, O| -> Result<(), FastifyError> from {}, options: O) -> Result<(), FastifyError> {
+    let child = child_scope(app, join_path(app.prefix, options.prefix()))
+    let outcome = plugin(mut child, options)
+    finish_child(mut app, move child, move outcome, false)
+}
+
+/// Register a plugin in this scope, so its hooks, decorations, and error handlers
+/// apply here too. Its prefix is ignored. If it fails, nothing it did remains.
+pub fn Fastify.registerInline<O: PluginOptions>(mut app: Fastify, plugin: |mut Fastify, O| -> Result<(), FastifyError> from {}, options: O) -> Result<(), FastifyError> {
+    let child = child_scope(app, app.prefix)
+    let outcome = plugin(mut child, options)
+    finish_child(mut app, move child, move outcome, true)
+}
+
+/// A scope that sees what `app` sees and owns nothing yet.
+priv fn child_scope(app: Fastify, prefix: str) -> Fastify {
+    Fastify {
+        prefix: prefix.clone(),
+        hooks: app.hooks.clone(),
+        error_handlers: app.error_handlers.clone(),
+        decorations: Decorations {
+            server: app.decorations.server.clone(),
+            owned: Vec.new_linear<OwnedDecorator>(),
+            masters: app.decorations.masters.clone(),
+            primary: app.decorations.primary,
+        },
+        routes: app.routes.clone(),
+        not_found: app.not_found.clone(),
+        close_hooks: close_hooks_new(),
+        shared_close_hooks: close_hooks_new(),
+    }
+}
+
+/// Keep a successful child's work, or release a failed one's decorations.
+priv fn finish_child(mut app: Fastify, move child: Fastify, move outcome: Result<(), FastifyError>, inline: bool) -> Result<(), FastifyError> {
+    let Fastify { hooks, error_handlers, decorations, routes, not_found, close_hooks, shared_close_hooks, .. } = move child
+    if outcome is .Err(error) {
+        decorations_release(move decorations)
+        return .Err(error.clone())
+    }
+    let Decorations { server, owned, masters, .. } = move decorations
+    adopt_close(mut app.close_hooks, close_hooks, server, inline)
+    adopt_close(mut app.shared_close_hooks, shared_close_hooks, server, inline)
+    app.routes = routes
+    app.not_found = not_found
+    app.decorations.masters = masters
+    if inline {
+        app.hooks = hooks
+        app.error_handlers = error_handlers
+        app.decorations.server = server
+    }
+    owned.drain_with { move decorator => app.decorations.owned.push_linear(move decorator) }
+    .Ok(())
+}

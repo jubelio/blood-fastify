@@ -9,10 +9,9 @@ priv fn parameter_name(segment: str) -> Option<str> {
     }
 }
 
-/// Match `path` against `pattern`, returning the captured parameters in order.
-priv fn match_path(pattern: str, path: str) -> Option<Vec<PathParam>> {
-    let pattern_segments = pattern.split("/")
-    let path_segments = path.split("/")
+/// Match split path segments against a split pattern, returning the captured
+/// parameters in order.
+priv fn match_path(pattern_segments: Vec<str>, path_segments: Vec<str>) -> Option<Vec<PathParam>> {
     if pattern_segments.len() != path_segments.len() {
         return .None
     }
@@ -37,9 +36,7 @@ priv fn match_path(pattern: str, path: str) -> Option<Vec<PathParam>> {
 
 /// Whether `candidate` should win over `current` when both match a path:
 /// the first differing segment decides, and static beats parameter.
-priv fn pattern_precedes(candidate: str, current: str) -> bool {
-    let candidate_segments = candidate.split("/")
-    let current_segments = current.split("/")
+priv fn pattern_precedes(candidate_segments: Vec<str>, current_segments: Vec<str>) -> bool {
     if candidate_segments.len() != current_segments.len() {
         return false
     }
@@ -50,5 +47,24 @@ priv fn pattern_precedes(candidate: str, current: str) -> bool {
             return candidate_static
         }
     }
-    std.text.cmp(candidate, current) == .Less
+    std.text.cmp(std.text.join(candidate_segments, "/"), std.text.join(current_segments, "/")) == .Less
+}
+
+/// Whether every segment of `prefix` matches the start of the path. `/api`
+/// covers `/api` and `/api/x`, not `/apiary`.
+priv fn prefix_covers(prefix: str, path_segments: Vec<str>) -> bool {
+    let prefix_segments = prefix.split("/")
+    while prefix_segments.len() > 1 && prefix_segments[prefix_segments.len() - 1].is_empty() {
+        prefix_segments.truncate(prefix_segments.len() - 1)
+    }
+    if prefix_segments.len() > path_segments.len() {
+        return false
+    }
+    match_path(prefix_segments, path_segments.slice(0, prefix_segments.len())).is_some()
+}
+
+priv fn join_path(prefix: str, path: str) -> str {
+    let result = prefix.clone()
+    result.push(path)
+    result
 }

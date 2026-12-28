@@ -51,7 +51,7 @@ priv fn find_entry(entries: Vec<DecoratorEntry>, name: str) -> Option<DecoratorE
 /// The box holding `name`, if it is visible and stored as `kind`.
 priv fn lookup(server: Server, name: str, kind: DecoratorKind) -> Result<u64, FastifyError> {
     let .Some(entry) = find_entry(server.entries, name) else {
-        return .Err(fastify_error(500, "FST_ERR_DEC_MISSING", "decoration '$name' is not registered"))
+        return .Err(missing_error(name))
     }
     if entry.kind != kind {
         let accessor = match entry.kind {
@@ -129,6 +129,10 @@ pub fn Server.with_locked<T: std.Storable + std.Portable, R>(server: Server, key
         .Busy => .Err(busy_error(key.name))
         .Invalid => .Err(type_error(key.name))
     }
+}
+
+priv fn missing_error(name: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_DEC_MISSING", "decoration '$name' is not registered")
 }
 
 /// Explain why a box could not be borrowed.

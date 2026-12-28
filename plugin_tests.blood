@@ -1,0 +1,212 @@
+namespace blood_fastify
+
+@derive(Copy)
+priv struct Prefix { version: u64 }
+impl PluginOptions for Prefix {
+    fn prefix(o: Prefix) -> str { "/v${o.version}" }
+}
+
+priv fn child_suffix(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Ok(payload_plus(p, "+child")) }
+priv fn child_errors(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("child:${e.code}") }
+priv fn root_errors(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("root:${e.code}") }
+priv fn child_missing(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.code(404)
+    r.send_text("child missing") }
+priv fn root_missing(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.code(404)
+    r.send_text("root missing") }
+priv fn read_counter(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    let counter = q.server.require(counter_key())?
+    r.send_text("n=${counter.n}")
+}
+
+/// Uses everything a scope can hold.
+priv fn full_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.decorate(counter_key(), Counter { n: 5 })?
+    app.addHook(.OnSend(.Fn(child_suffix)))
+    app.setErrorHandler(.Fn(child_errors))
+    app.get("/n", .Fn(read_counter))?
+    app.get("/fail", .Fn(fails))
+}
+priv fn nesting_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.register(full_plugin, Prefix { version: options.version + 1 })
+}
+/// Succeeds inside, then fails, so nested work must be undone too.
+priv fn failing_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.registerInline(full_plugin, options)?
+    app.decorateShared(hits_key()) { => new_hits() }?
+    app.setNotFoundHandler(.Fn(child_missing))?
+    app.addHook(.OnClose(.Fn(close_child)))
+    .Err(boom("PLUGIN"))
+}
+priv fn needs_counter(mut app: Fastify, options: NoOptions) -> Result<(), FastifyError> {
+    app.requireDecorator(counter_key())?
+    app.get("/dependent", .Fn(read_counter))
+}
+priv fn shared_plugin(mut app: Fastify, options: NoOptions) -> Result<(), FastifyError> {
+    app.decorateShared(hits_key()) { => new_hits() }
+}
+
+test "nested prefixes compose" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.register(nesting_plugin, Prefix { version: 1 }).is_ok()
+        assert body_of(app, "GET", "/v1/v2/n") == "200 n=5+child"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "register keeps hooks, decorations, and error handlers private" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.setErrorHandler(.Fn(root_errors))
+        assert app.register(full_plugin, Prefix { version: 1 }).is_ok()
+        assert app.get("/n", .Fn(read_counter)).is_ok()
+        assert app.get("/fail", .Fn(fails)).is_ok()
+        assert body_of(app, "GET", "/v1/n") == "200 n=5+child"
+        assert body_of(app, "GET", "/v1/fail") == "200 child:HANDLER+child"
+        assert body_of(app, "GET", "/n") == "200 root:FST_ERR_DEC_MISSING"
+        assert body_of(app, "GET", "/fail") == "200 root:HANDLER"
+        assert !app.hasDecorator(counter_key())
+        // A sibling can use the same private name.
+        assert app.register(full_plugin, Prefix { version: 2 }).is_ok()
+        assert body_of(app, "GET", "/v2/n") == "200 n=5+child"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "registerInline shares its scope and ignores the prefix" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.registerInline(full_plugin, Prefix { version: 1 }).is_ok()
+        assert app.hasDecorator(counter_key())
+        assert app.get("/later", .Fn(fails)).is_ok()
+        assert body_of(app, "GET", "/n") == "200 n=5+child"
+        assert body_of(app, "GET", "/later") == "200 child:HANDLER+child"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a plugin can require another package's decoration" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert code_of(app.register(needs_counter, NoOptions {})) == "FST_ERR_DEC_MISSING"
+        assert body_of(app, "GET", "/dependent") == "404 not found"
+        assert app.decorate(counter_key(), Counter { n: 3 }).is_ok()
+        assert app.register(needs_counter, NoOptions {}).is_ok()
+        assert body_of(app, "GET", "/dependent") == "200 n=3"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a failed plugin changes nothing, even after nested success" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/keep", .Fn(me)).is_ok()
+        assert code_of(app.registerInline(failing_plugin, Prefix { version: 1 })) == "PLUGIN"
+        assert !app.hasDecorator(counter_key())
+        assert body_of(app, "GET", "/n") == "404 not found"
+        assert body_of(app, "GET", "/keep") == "200 me"
+        // Names, including app-wide shared ones, are free again.
+        assert app.registerInline(full_plugin, Prefix { version: 1 }).is_ok()
+        assert app.register(shared_plugin, NoOptions {}).is_ok()
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "failed plugins release their boxes" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        for _ in 0..25000 {
+            assert app.register(failing_plugin, Prefix { version: 1 }).is_err()
+        }
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "shared names are unique across sibling scopes" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.register(shared_plugin, NoOptions {}).is_ok()
+        assert code_of(app.register(shared_plugin, NoOptions {})) == "FST_ERR_DEC_ALREADY_PRESENT"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+priv shareable service Source { fn value() -> u64; }
+priv layer Source.Fixed: Source { fn value() -> u64 { 42 } }
+priv fn io_plugin(mut app: Fastify, options: NoOptions) -> Result<(), FastifyError> needs { Source } {
+    app.decorate(counter_key(), Counter { n: Source.value() })
+}
+
+test "a plugin can use services while registering" {
+    provide { Handlers.Empty, Source.Fixed } {
+        let app = fastify()
+        assert app.registerInline({ a, o => io_plugin(mut a, o) }, NoOptions {}).is_ok()
+        assert app.get("/n", .Fn(read_counter)).is_ok()
+        assert body_of(app, "GET", "/n") == "200 n=42"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+priv fn missing_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.addHook(.OnSend(.Fn(child_suffix)))
+    app.setNotFoundHandler(.Fn(child_missing))
+}
+
+test "the longest matching prefix answers unmatched requests" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.register(missing_plugin, Prefix { version: 1 }).is_ok()
+        assert body_of(app, "GET", "/v1/none") == "404 child missing+child"
+        assert body_of(app, "GET", "/v10/none") == "404 not found"
+        assert app.setNotFoundHandler(.Fn(root_missing)).is_ok()
+        assert body_of(app, "GET", "/v10/none") == "404 root missing"
+        assert body_of(app, "BREW", "/v1") == "404 child missing+child"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "one prefix has one not-found handler" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.setNotFoundHandler(.Fn(root_missing)).is_ok()
+        assert code_of(app.setNotFoundHandler(.Fn(child_missing))) == "FST_ERR_NOT_FOUND_HANDLER_PRESENT"
+        assert code_of(app.registerInline(missing_plugin, Prefix { version: 1 })) == "FST_ERR_NOT_FOUND_HANDLER_PRESENT"
+        assert body_of(app, "GET", "/none") == "404 root missing"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+/// Logs to captured stderr, which outlives the app being closed.
+priv layer CloseHandlers: Handlers needs { Handlers, std.sys.Stdio } {
+    fn has(id: str) -> bool { id.starts_with("close/") || Handlers.has(id) }
+    fn close(id: str, server: Server) -> Result<(), FastifyError> {
+        let n = server.require(counter_key())
+        let seen = match n {
+            .Ok(c) => "${c.n}"
+            .Err(e) => e.code.clone()
+        }
+        std.sys.Stdio.eprintln("$id=$seen")
+        if id.contains("bad") { .Err(boom(id)) } else { .Ok(()) }
+    }
+    ..
+}
+priv fn close_child(s: Server) -> Result<(), FastifyError> { .Ok(()) }
+priv fn closing_plugin(mut app: Fastify, options: NoOptions) -> Result<(), FastifyError> {
+    app.addHook(.OnClose(.Service("close/child-1")))
+    app.addHook(.OnClose(.Service("close/child-2-bad")))
+    app.addHook(.OnSharedClose(.Service("close/child-shared")))
+    app.decorate(counter_key(), Counter { n: 8 })
+}
+
+test "close runs children first, latest first, past errors, with decorations readable" {
+    provide { Handlers.Empty, CloseHandlers, std.sys.Stdio.Capture } {
+        let app = fastify()
+        app.addHook(.OnSharedClose(.Service("close/root-shared")))
+        app.addHook(.OnClose(.Service("close/root-1")))
+        assert app.register(closing_plugin, NoOptions {}).is_ok()
+        app.addHook(.OnClose(.Service("close/root-2-bad")))
+        assert code_of(Fastify.close(move app)) == "close/child-2-bad"
+        let steps = std.sys.Stdio.Capture.stderr_text()?.trim().lines()
+        assert std.text.join(steps, " ") == "close/child-2-bad=8 close/child-1=8 close/root-2-bad=FST_ERR_DEC_MISSING close/root-1=FST_ERR_DEC_MISSING close/child-shared=8 close/root-shared=FST_ERR_DEC_MISSING"
+    }
+}

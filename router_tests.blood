@@ -1,7 +1,7 @@
 namespace blood_fastify
 
 priv fn matches(pattern: str, path: str) -> bool {
-    match_path(pattern, path).is_some()
+    match_path(pattern.split("/"), path.split("/")).is_some()
 }
 
 test "static paths match exactly" {
@@ -19,7 +19,7 @@ test "a parameter matches one non-empty segment" {
 }
 
 test "matching captures parameters in order" {
-    let .Some(params) = match_path("/users/{id}/posts/{post}", "/users/42/posts/7") else {
+    let .Some(params) = match_path("/users/{id}/posts/{post}".split("/"), "/users/42/posts/7".split("/")) else {
         assert false
         return
     }
@@ -30,8 +30,22 @@ test "matching captures parameters in order" {
     assert params[1].value == "7"
 }
 
+priv fn precedes(candidate: str, current: str) -> bool {
+    pattern_precedes(candidate.split("/"), current.split("/"))
+}
+
 test "static segments take precedence over parameters" {
-    assert pattern_precedes("/users/me", "/users/{id}")
-    assert !pattern_precedes("/users/{id}", "/users/me")
-    assert pattern_precedes("/a/b/{x}", "/a/{y}/c")
+    assert precedes("/users/me", "/users/{id}")
+    assert !precedes("/users/{id}", "/users/me")
+    assert precedes("/a/b/{x}", "/a/{y}/c")
+}
+
+test "a prefix covers whole segments only" {
+    assert prefix_covers("", "/x".split("/"))
+    assert prefix_covers("/api", "/api".split("/"))
+    assert prefix_covers("/api", "/api/x".split("/"))
+    assert prefix_covers("/api/", "/api/x".split("/"))
+    assert !prefix_covers("/api", "/apiary".split("/"))
+    assert !prefix_covers("/api/v1", "/api".split("/"))
+    assert prefix_covers("/{tenant}/api", "/acme/api/x".split("/"))
 }

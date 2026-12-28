@@ -1,0 +1,106 @@
+namespace blood_fastify
+
+/// Echoes the route's parameters and body, to show which route ran.
+priv fn echo(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.send_text("${q.method} ${q.param("id") ?? "-"}")
+}
+priv fn me(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("me") }
+
+priv fn body_of(app: Fastify, method: str, path: str) -> str needs { Handlers } {
+    let reply = app.inject(InjectOptions.new(method, path))
+    "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+}
+
+priv fn suffix_scope(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Ok(payload_plus(p, "+scope")) }
+priv fn suffix_route(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Ok(payload_plus(p, "+route")) }
+priv fn close_noop(s: Server) -> Result<(), FastifyError> { .Ok(()) }
+
+test "every method helper registers its method" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        let ok = app.get("/r/{id}", .Fn(echo)).is_ok()
+            && app.post("/r/{id}", .Fn(echo)).is_ok()
+            && app.put("/r/{id}", .Fn(echo)).is_ok()
+            && app.patch("/r/{id}", .Fn(echo)).is_ok()
+            && app.delete("/r/{id}", .Fn(echo)).is_ok()
+            && app.head("/r/{id}", .Fn(echo)).is_ok()
+            && app.options("/r/{id}", .Fn(echo)).is_ok()
+        assert ok
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+            assert body_of(app, method, "/r/7") == "200 $method 7"
+        }
+        assert body_of(app, "TRACE", "/r/7") == "404 not found"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "static routes win in either registration order" {
+    provide { Handlers.Empty } {
+        let a = fastify()
+        assert a.get("/users/{id}", .Fn(echo)).is_ok()
+        assert a.get("/users/me", .Fn(me)).is_ok()
+        let b = fastify()
+        assert b.get("/users/me", .Fn(me)).is_ok()
+        assert b.get("/users/{id}", .Fn(echo)).is_ok()
+        assert body_of(a, "GET", "/users/me") == "200 me"
+        assert body_of(b, "GET", "/users/me") == "200 me"
+        assert body_of(b, "GET", "/users/9") == "200 GET 9"
+        assert Fastify.close(move a).is_ok()
+        assert Fastify.close(move b).is_ok()
+    }
+}
+
+test "a duplicate route is refused and the first stays" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/x", .Fn(me)).is_ok()
+        assert code_of(app.get("/x", .Fn(echo))) == "FST_ERR_DUPLICATED_ROUTE"
+        assert app.post("/x", .Fn(echo)).is_ok()
+        assert body_of(app, "GET", "/x") == "200 me"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "route hooks follow scope hooks and later hooks do not apply" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.addHook(.OnSend(.Fn(suffix_scope)))
+        let options = RouteOptions { method: "GET", path: "/x", handler: .Fn(me), hooks: [.OnSend(.Fn(suffix_route))] }
+        assert app.route(options).is_ok()
+        app.addHook(.OnSend(.Fn(suffix_scope)))
+        assert body_of(app, "GET", "/x") == "200 me+scope+route"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "close hooks are refused on routes" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        for hook in [Hook.OnClose(.Fn(close_noop)), Hook.OnSharedClose(.Fn(close_noop))] {
+            let options = RouteOptions { method: "GET", path: "/x", handler: .Fn(me), hooks: [hook.clone()] }
+            assert code_of(app.route(options)) == "FST_ERR_HOOK_INVALID"
+        }
+        assert body_of(app, "GET", "/x") == "404 not found"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "ready finds an unserved id wherever it is used" {
+    provide { Handlers.Empty, NameHandlers } {
+        for place in 0..6u64 {
+            let app = fastify()
+            assert app.get("/ok", .Service("name/get")).is_ok()
+            assert app.ready().is_ok()
+            match place {
+                0 => { let _ = app.get("/x", .Service("gone/x")) }
+                1 => { let _ = app.route(RouteOptions { method: "GET", path: "/x", handler: .Fn(me), hooks: [.OnSend(.Service("gone/x"))] }) }
+                2 => { app.addHook(.OnResponse(.Service("gone/x"))) }
+                3 => { app.setErrorHandler(.Service("gone/x")) }
+                4 => { let _ = app.setNotFoundHandler(.Service("gone/x")) }
+                _ => { app.addHook(.OnSharedClose(.Service("gone/x"))) }
+            }
+            assert code_of(app.ready()) == "FST_ERR_HANDLER_MISSING"
+            let _ = Fastify.close(move app)
+        }
+    }
+}
