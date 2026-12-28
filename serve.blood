@@ -20,6 +20,56 @@ pub struct ListenOptions {
 /// How often an idle worker checks `stop`.
 priv const STOP_POLL_MS: u64 = 50
 
+/// How often `serve` checks for a server that stopped by itself.
+priv const SIGNAL_WAIT_NS: u64 = 200000000
+
+/// Serve until Ctrl-C or SIGTERM, then finish open connections and close.
+/// Returns the first error. Use `listen` to decide yourself when to stop.
+pub fn serve(options: ListenOptions) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    // Open the watcher before any worker starts, so workers inherit it.
+    let signals = match try std.sys.Signals.open([.Int, .Term]) {
+        .Ok(watcher) => watcher
+        .Err(error) => { return .Err(signal_error(error)) }
+    }
+    let result = listen_until_signal(options, signals)
+    let closed = try std.sys.Signals.close(move signals)
+    if result.is_err() { return result }
+    match closed {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(signal_error(error))
+    }
+}
+
+priv fn listen_until_signal(options: ListenOptions, signals: std.sys.SignalWatcher) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let server = fork {
+            let result = listen(options, stop)
+            stop.store(true, .Release)
+            result
+        }
+        let waited = wait_for_stop(signals, stop)
+        stop.store(true, .Release)
+        let served = std.tasks.Task.join_ok(move server)
+        if served.is_err() { served } else { waited }
+    }
+}
+
+/// Return once a signal arrives or `stop` is true.
+priv fn wait_for_stop(signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { std.sys.Signals } {
+    while !stop.load(.Acquire) {
+        match try std.sys.Signals.wait(signals, .Some(SIGNAL_WAIT_NS)) {
+            .Ok(signal) => { if signal.is_some() { break } }
+            .Err(error) => { return .Err(signal_error(error)) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn signal_error(error: std.sys.IoError) -> FastifyError {
+    fastify_error(500, "FST_ERR_LISTEN", "signals: ${error.kind}")
+}
+
 /// Serve until `stop` is true, or until a worker fails, which sets `stop`.
 /// Returns the first error after every worker has finished.
 pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {

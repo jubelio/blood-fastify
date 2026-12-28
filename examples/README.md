@@ -12,7 +12,7 @@ blood run examples.main    # the quickstart server, on port 3000
 
 | File | Shows | Guide |
 |---|---|---|
-| `quickstart.blood` | an application, testing with `inject`, and a server that stops on Ctrl-C | [Quickstart](../docs.md#quickstart) |
+| `quickstart.blood` | an application, testing with `inject`, and a server that stops on Ctrl-C with `serve` | [Quickstart](../docs.md#quickstart) |
 | `routing.blood` | parameters, precedence, raw bodies, a not-found handler | [Routes](../docs.md#routes) |
 | `lifecycle.blood` | answering early, changing the body, handling errors | [Lifecycle](../docs.md#lifecycle) |
 | `plugins.blood` | options, prefixes, `register` and `registerInline` | [Scoping](../docs.md#scoping) |

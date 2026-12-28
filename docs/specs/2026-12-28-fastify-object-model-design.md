@@ -114,7 +114,7 @@ provide {
     std.sys.Host, std.tasks.PoolTasks,
     blood_fastify.Handlers.Empty, pg.PgHandlers, pg.Db.Live, MyApp
 } {
-    blood_fastify.listen(options, stop)
+    blood_fastify.serve(options)
 }
 ```
 
@@ -144,7 +144,7 @@ pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError
 | `FST_ERR_DEC_BOX` | box allocation failed |
 | `FST_ERR_DEC_KIND` | wrong accessor for how the value was decorated |
 | `FST_ERR_DEC_SHARED_MISMATCH` | a worker build asked for a shared key the primary build did not create |
-| `FST_ERR_LISTEN` | a worker could not bind or serve |
+| `FST_ERR_LISTEN` | a worker could not bind or serve, or `serve` could not watch for signals |
 | `FST_ERR_HOOK_INVALID` | hook not allowed on a route |
 | `FST_ERR_HANDLER_MISSING` | no provided layer serves a service ID |
 
@@ -295,6 +295,8 @@ pub shareable service Application {
     fn build(mut app: Fastify) -> Result<(), FastifyError> from {};
 }
 pub struct ListenOptions { pub addr: u32, pub port: u16, pub workers: u64, pub drain_ms: u64 }
+pub fn serve(options: ListenOptions) -> Result<(), FastifyError>
+    needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
 pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError>
     needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
 ```
@@ -374,6 +376,10 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
 4. Each worker runs its `OnClose` hooks and closes its app on its own thread.
 5. After every worker has finished, the primary runs its `OnClose` hooks, then
    `OnSharedClose` hooks, and releases the shared values.
+
+`serve` wraps `listen` for programs that stop on Ctrl-C or SIGTERM. It opens the
+signal watcher before starting workers, so they inherit it, and sets `stop` when a
+signal arrives.
 
 `http.serve_sharded_until` is not used: its handler trait cannot declare
 `needs`.

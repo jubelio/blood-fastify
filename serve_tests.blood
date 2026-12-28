@@ -183,3 +183,56 @@ test "too many workers is a startup error" {
         assert code_of(listen(ListenOptions { port: 18478u16, workers: 100000 }, stop)) == "FST_ERR_LISTEN"
     }
 }
+
+/// Serve one request, then inject `signal`; the error code and the watchers left open.
+priv fn serve_until_signal(port: u16, signal: std.sys.Signal) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl } {
+    let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let options = ListenOptions { port: port, workers: 2, drain_ms: 200 }
+    provide { Handlers.Empty, LogHandlers, CountingApp(0), http.LiteralLookup, http.ClientFetch(local) } {
+        scope {
+            let server = fork { code_of(serve(options)) }
+            let good = fetch(port, "1")
+            std.sys.Signals.Test.inject(signal)
+            let code = std.tasks.Task.join_ok(move server)
+            "good=$good code=$code open=${std.sys.Signals.Test.open_count()}"
+        }
+    }
+}
+
+test "serve stops cleanly on Ctrl-C and on SIGTERM" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+            assert serve_until_signal(18479u16, .Int) == "good=true code= open=0"
+            assert serve_until_signal(18480u16, .Term) == "good=true code= open=0"
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log_lines(log) == "close,close,close,close,close,close,init,init,shared 1,shared 1"
+            assert log.trim().ends_with("shared 1")
+        }
+    }
+}
+
+test "serve returns a startup error without waiting for a signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test, Handlers.Empty, LogHandlers, CountingApp(1) } {
+            assert code_of(serve(ListenOptions { port: 18481u16, workers: 2 })) == "BUILD"
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
+
+/// Signals that open but fail while waiting.
+priv layer BrokenSignals: std.sys.Signals needs { std.sys.Signals } {
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "signals" }
+    }
+    ..
+}
+
+test "serve reports a signal failure and still shuts down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test, BrokenSignals, Handlers.Empty, LogHandlers, CountingApp(0) } {
+            assert code_of(serve(ListenOptions { port: 18482u16, workers: 1, drain_ms: 200 })) == "FST_ERR_LISTEN"
+            assert std.sys.Stdio.Capture.stderr_text()?.trim().ends_with("shared 0")
+        }
+    }
+}
