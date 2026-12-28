@@ -1,0 +1,42 @@
+namespace blood_fastify
+
+test "InjectOptions.new starts without headers or a body" {
+    let options = InjectOptions.new("GET", "/users")
+    assert options.method == "GET"
+    assert options.path == "/users"
+    assert options.headers.is_empty()
+    assert options.body.is_empty()
+}
+
+test "reply mutators set status, headers, and body" {
+    let reply = Reply.new()
+    assert reply.status == 200
+    assert !reply.is_sent()
+    reply.code(201)
+    reply.header("x-test", "yes")
+    reply.send_text("created")?
+    assert reply.status == 201
+    assert reply.headers[0].name == "x-test"
+    assert reply.headers[0].value == "yes"
+    assert reply.body == std.bytes.of_str("created")
+    assert reply.is_sent()
+    assert reply.lateError().is_none()
+}
+
+test "a second send is refused and keeps the first body" {
+    let reply = Reply.new()
+    reply.send_text("first")?
+    let second = reply.send_text("second")
+    let third = reply.send_bytes([1u8])
+    assert error_code(second) == "FST_ERR_REP_ALREADY_SENT"
+    assert error_code(third) == "FST_ERR_REP_ALREADY_SENT"
+    assert reply.body == std.bytes.of_str("first")
+}
+
+/// Test helper: the error code of a failed result, or an empty string.
+priv fn error_code(result: Result<(), FastifyError>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(error) => error.code.clone()
+    }
+}

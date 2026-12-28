@@ -1,0 +1,37 @@
+namespace blood_fastify
+
+priv fn matches(pattern: str, path: str) -> bool {
+    match_path(pattern, path).is_some()
+}
+
+test "static paths match exactly" {
+    assert matches("/health", "/health")
+    assert !matches("/health", "/healthy")
+    assert matches("/Users", "/Users")
+    assert !matches("/Users", "/users")
+    assert !matches("/users", "/users/")
+}
+
+test "a parameter matches one non-empty segment" {
+    assert matches("/users/{id}", "/users/42")
+    assert !matches("/users/{id}", "/users/")
+    assert !matches("/users/{id}", "/users/42/extra")
+}
+
+test "matching captures parameters in order" {
+    let .Some(params) = match_path("/users/{id}/posts/{post}", "/users/42/posts/7") else {
+        assert false
+        return
+    }
+    assert params.len() == 2
+    assert params[0].name == "id"
+    assert params[0].value == "42"
+    assert params[1].name == "post"
+    assert params[1].value == "7"
+}
+
+test "static segments take precedence over parameters" {
+    assert pattern_precedes("/users/me", "/users/{id}")
+    assert !pattern_precedes("/users/{id}", "/users/me")
+    assert pattern_precedes("/a/b/{x}", "/a/{y}/c")
+}

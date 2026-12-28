@@ -1,63 +1,81 @@
 namespace blood_fastify
 
+/// A framework or application failure. `status` is the HTTP status the default
+/// error handler answers with.
+pub struct FastifyError {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError {
+    FastifyError { status: status, code: code.clone(), message: message.clone() }
+}
+
 pub struct Header {
     pub name: str
     pub value: str
 }
 
-pub struct Request {
+/// A `{name}` path segment and the text it matched.
+pub struct PathParam {
+    pub name: str
+    pub value: str
+}
+
+/// A request to dispatch without a socket.
+pub struct InjectOptions {
     pub method: str
     pub path: str
     pub headers: Vec<Header>
     pub body: Vec<u8>
 }
 
+pub fn InjectOptions.new(method: str, path: str) -> InjectOptions {
+    InjectOptions { method: method.clone(), path: path.clone(), headers: [], body: [] }
+}
+
+/// The response being built. The first send wins; see `lateError`.
 pub struct Reply {
     pub status: u16
     pub headers: Vec<Header>
     pub body: Vec<u8>
-    pub sent: bool
+    priv sent: bool
+    priv late_error: Option<FastifyError>
 }
 
-pub fn reply_text(status: u16, text: str) -> Reply {
-    Reply {
-        status: status,
-        headers: [],
-        body: std.bytes.of_str(text),
-        sent: false
-    }
+pub fn Reply.new() -> Reply {
+    Reply { status: 200, headers: [], body: [], sent: false, late_error: .None }
 }
 
-pub fn send_reply(mut reply: Reply) -> bool {
+pub fn Reply.code(mut reply: Reply, status: u16) {
+    reply.status = status
+}
+
+/// Add a header. Repeated names are kept in order.
+pub fn Reply.header(mut reply: Reply, name: str, value: str) {
+    reply.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Reply.send_text(mut reply: Reply, text: str) -> Result<(), FastifyError> {
+    reply.send_bytes(std.bytes.of_str(text))
+}
+
+/// Set the body and mark the reply sent. Fails, changing nothing, if it was already sent.
+pub fn Reply.send_bytes(mut reply: Reply, bytes: Vec<u8>) -> Result<(), FastifyError> {
     if reply.sent {
-        return false
+        return .Err(fastify_error(500, "FST_ERR_REP_ALREADY_SENT", "reply was already sent"))
     }
+    reply.body = bytes.clone()
     reply.sent = true
-    true
+    .Ok(())
 }
 
-test "reply_text initializes reply" {
-    let reply = reply_text(201, "created")
-    assert reply.status == 201
-    assert reply.body == std.bytes.of_str("created")
-    assert !reply.sent
+pub fn Reply.is_sent(reply: Reply) -> bool {
+    reply.sent
 }
 
-test "send_reply marks reply sent and rejects a second send" {
-    let reply = Reply { status: 200, headers: [], body: [], sent: false }
-    assert send_reply(mut reply)
-    assert reply.sent
-    assert !send_reply(mut reply)
-}
-
-priv fn handler_probe(request: Request, reply: Reply) -> Reply {
-    reply.clone()
-}
-
-test "handler accepts a non-capturing function value" {
-    let request = Request { method: "GET", path: "/", headers: [], body: [] }
-    let reply = Reply { status: 200, headers: [], body: [], sent: false }
-    let handler: fn(Request, Reply) -> Reply = handler_probe
-    let result = handler(request, reply)
-    assert result.status == 200
+/// The first error returned after the reply was sent, if any. It did not change the response.
+pub fn Reply.lateError(reply: Reply) -> Option<FastifyError> {
+    reply.late_error.clone()
 }

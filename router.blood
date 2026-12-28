@@ -1,162 +1,54 @@
 namespace blood_fastify
 
-@derive(Copy)
-pub struct RouteConflict {}
-
-pub struct Route {
-    pub method: str
-    pub path: str
-    pub handler: fn(Request, Reply) -> Reply
-    pub hooks: PluginHooks
-}
-
-pub struct Router {
-    routes: Vec<Route>
-}
-
-priv fn parameter_segment(segment: str) -> bool {
-    segment.len() > 2 && segment.starts_with("{") && segment.ends_with("}")
-}
-
-priv fn path_matches(pattern: str, path: str) -> bool {
-    let pattern_segments = pattern.split("/")
-    let path_segments = path.split("/")
-    if pattern_segments.len() != path_segments.len() {
-        return false
-    }
-    for i in 0..pattern_segments.len() {
-        if parameter_segment(pattern_segments[i]) {
-            if path_segments[i].is_empty() {
-                return false
-            }
-        } else if pattern_segments[i] != path_segments[i] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn route_precedes(candidate: Route, current: Route) -> bool {
-    let candidate_segments = candidate.path.split("/")
-    let current_segments = current.path.split("/")
-    if candidate_segments.len() != current_segments.len() {
-        return false
-    }
-    for i in 0..candidate_segments.len() {
-        let candidate_parameter = parameter_segment(candidate_segments[i])
-        let current_parameter = parameter_segment(current_segments[i])
-        if candidate_parameter != current_parameter {
-            return !candidate_parameter
-        }
-    }
-    match std.text.cmp(candidate.path, current.path) {
-        .Less => true,
-        .Equal => false,
-        .Greater => false,
-    }
-}
-
-pub fn router_new() -> Router {
-    Router { routes: [] }
-}
-
-pub fn router_add(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply) fails { RouteConflict } {
-    router_add_with_hooks(mut r, method, path, handler, plugin_hooks_new())?
-}
-
-pub fn router_add_with_hooks(mut r: Router, method: str, path: str, handler: fn(Request, Reply) -> Reply, hooks: PluginHooks) fails { RouteConflict } {
-    for route in r.routes {
-        if route.method == method && route.path == path {
-            fail RouteConflict {}
-        }
-    }
-    r.routes.push(Route {
-        method: method.clone(),
-        path: path.clone(),
-        handler: handler,
-        hooks: hooks.clone(),
-    })
-}
-
-pub fn router_match(r: Router, method: str, path: str) -> Option<Route> {
-    let found = false
-    let best = 0
-    for i in 0..r.routes.len() {
-        let route = r.routes[i]
-        if route.method == method && path_matches(route.path, path) {
-            if !found {
-                found = true
-                best = i
-            } else if route_precedes(route, r.routes[best]) {
-                best = i
-            }
-        }
-    }
-    if found {
-        .Some(r.routes[best].clone())
+/// The name inside a `{name}` segment, or `.None` for a static segment.
+priv fn parameter_name(segment: str) -> Option<str> {
+    if segment.len() > 2 && segment.starts_with("{") && segment.ends_with("}") {
+        .Some(segment[1..segment.len() - 1].clone())
     } else {
         .None
     }
 }
 
-priv fn hello(request: Request, reply: Reply) -> Reply {
-    reply_text(200, "ok")
-}
-
-test "matches static path" {
-    let r = router_new()
-    router_add(mut r, "GET", "/health", hello)?
-    assert router_match(r, "GET", "/health").is_some()
-}
-
-test "matches path parameter" {
-    let r = router_new()
-    router_add(mut r, "GET", "/users/{id}", hello)?
-    assert router_match(r, "GET", "/users/42").is_some()
-    assert !router_match(r, "GET", "/users/").is_some()
-    assert !router_match(r, "GET", "/users/42/extra").is_some()
-}
-
-test "rejects duplicate route" {
-    let r = router_new()
-    router_add(mut r, "GET", "/users", hello)?
-    let conflict = try {
-        router_add(mut r, "GET", "/users", hello)?
-        false
-    } catch {
-        RouteConflict { .. } => true
+/// Match `path` against `pattern`, returning the captured parameters in order.
+priv fn match_path(pattern: str, path: str) -> Option<Vec<PathParam>> {
+    let pattern_segments = pattern.split("/")
+    let path_segments = path.split("/")
+    if pattern_segments.len() != path_segments.len() {
+        return .None
     }
-    assert conflict
-}
-
-test "matches paths case sensitively" {
-    let r = router_new()
-    router_add(mut r, "GET", "/Users", hello)?
-    assert router_match(r, "GET", "/Users").is_some()
-    assert !router_match(r, "GET", "/users").is_some()
-}
-
-test "trailing slashes are significant" {
-    let r = router_new()
-    router_add(mut r, "GET", "/users", hello)?
-    assert router_match(r, "GET", "/users").is_some()
-    assert !router_match(r, "GET", "/users/").is_some()
-}
-
-test "static routes take precedence over parameters in either registration order" {
-    let parameter_first = router_new()
-    router_add(mut parameter_first, "GET", "/users/{id}", hello)?
-    router_add(mut parameter_first, "GET", "/users/me", hello)?
-    assert match router_match(parameter_first, "GET", "/users/me") {
-        .Some(route) => route.path == "/users/me",
-        .None => false,
+    let params: Vec<PathParam> = []
+    for i in 0..pattern_segments.len() {
+        match parameter_name(pattern_segments[i]) {
+            .Some(name) => {
+                if path_segments[i].is_empty() {
+                    return .None
+                }
+                params.push(PathParam { name: name.clone(), value: path_segments[i].clone() })
+            }
+            .None => {
+                if pattern_segments[i] != path_segments[i] {
+                    return .None
+                }
+            }
+        }
     }
+    .Some(params)
+}
 
-    let static_first = router_new()
-    router_add(mut static_first, "GET", "/users/me", hello)?
-    router_add(mut static_first, "GET", "/users/{id}", hello)?
-    assert match router_match(static_first, "GET", "/users/me") {
-        .Some(route) => route.path == "/users/me",
-        .None => false,
+/// Whether `candidate` should win over `current` when both match a path:
+/// the first differing segment decides, and static beats parameter.
+priv fn pattern_precedes(candidate: str, current: str) -> bool {
+    let candidate_segments = candidate.split("/")
+    let current_segments = current.split("/")
+    if candidate_segments.len() != current_segments.len() {
+        return false
     }
+    for i in 0..candidate_segments.len() {
+        let candidate_static = parameter_name(candidate_segments[i]).is_none()
+        let current_static = parameter_name(current_segments[i]).is_none()
+        if candidate_static != current_static {
+            return candidate_static
+        }
+    }
+    std.text.cmp(candidate, current) == .Less
 }
