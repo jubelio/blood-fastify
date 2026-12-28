@@ -31,3 +31,25 @@ priv fn media_type(request: Request) -> str {
     let end = value.find(";") ?? value.len()
     std.text.ascii_lower_str(value[0..end].trim())
 }
+
+/// `body` as your own type, including what hooks changed in it. The error is a 400 if
+/// the shape is wrong, or a 415 if the content type is one that is not parsed.
+pub fn Request.body_as<T: std.Json>(request: Request) -> Result<T, FastifyError> {
+    if request.unsupported && request.body is .Null {
+        return .Err(fastify_error(415, "FST_ERR_CTP_INVALID_MEDIA_TYPE", "Unsupported Media Type"))
+    }
+    let decoded = try { std.json.decode<T>(std.json.encode(request.body))? }
+    match move decoded {
+        .Ok(value) => .Ok(value)
+        .Err(bad) => .Err(fastify_error(400, "FST_ERR_VALIDATION", shape_message(bad)))
+    }
+}
+
+/// Leaves out the byte offset, which is not one in the client's text.
+priv fn shape_message(bad: std.json.Bad) -> str {
+    let subject = match bad.path() {
+        .Some(name) => "body field '$name'"
+        .None => "body"
+    }
+    if bad.found == .Missing { "$subject is required" } else { "$subject must be ${bad.expected}" }
+}

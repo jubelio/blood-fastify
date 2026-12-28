@@ -113,7 +113,7 @@ pub fn Reply.json<T: std.Json>(reply: Reply) -> Result<T, FastifyError> {
     let decoded = try { std.json.decode_bytes<T>(reply.body)? }
     match move decoded {
         .Ok(value) => .Ok(value)
-        .Err(bad) => .Err(fastify_error(500, "FST_ERR_REP_NOT_JSON", "the reply body cannot be read: $bad"))
+        .Err(bad) => .Err(fastify_error(500, "FST_ERR_REP_NOT_JSON", "the reply body cannot be read: ${bad.format()}"))
     }
 }
 

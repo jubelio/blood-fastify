@@ -146,3 +146,101 @@ test "a hook that answers before parsing wins over a malformed body" {
     let hooks: Vec<Hook> = [.PreParsing(.Fn(early)), .OnError(.Fn(on_error))]
     assert run_case_with(malformed(), hooks, .Fn(ok_handler), []) == "401 denied h0 | early"
 }
+
+@derive(std.Json)
+priv struct Address { pub city: str }
+@derive(std.Json)
+priv struct NewUser { pub name: str, pub age: u8 = 18, pub address: Option<Address> }
+
+priv fn greet_user(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    let user = q.body_as<NewUser>()?
+    let city = match user.address {
+        .Some(address) => address.city.clone()
+        .None => "nowhere"
+    }
+    r.send_text("${user.name} ${user.age} $city")
+}
+priv fn explain_errors(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.code(e.status)
+    r.send_text("${e.code} ${e.message}")
+}
+priv fn rename_user(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    let user = std.json.object()
+    user.push("name", .Str("bob"))
+    q.body = std.json.ObjectBuilder.finish(move user)
+    .Ok(())
+}
+
+priv fn greet_app() -> Fastify {
+    let app = fastify()
+    app.setErrorHandler(.Fn(explain_errors))
+    assert app.post("/", .Fn(greet_user)).is_ok()
+    app
+}
+
+priv fn greet_as(content_type: str, body: str) -> str {
+    provide { Handlers.Empty } {
+        let app = greet_app()
+        let options = InjectOptions.new("POST", "/")
+        options.headers = [Header { name: "content-type", value: content_type.clone() }]
+        options.body = std.bytes.of_str(body)
+        let reply = app.inject(options)
+        let _ = Fastify.close(move app)
+        "${reply.status} ${std.bytes.to_str(reply.body) ?? "binary"}"
+    }
+}
+priv fn greet(body: str) -> str { greet_as("application/json", body) }
+
+test "body_as reads a typed value" {
+    assert greet("{\"name\":\"ada\",\"age\":36,\"address\":{\"city\":\"London\"}}") == "200 ada 36 London"
+    assert greet("{\"extra\":[],\"name\":\"ada\"}") == "200 ada 18 nowhere"
+}
+
+test "a wrong shape is a 400 that names the field" {
+    assert greet("{\"name\":\"ada\",\"age\":\"x\"}") == "400 FST_ERR_VALIDATION body field 'age' must be u8"
+    assert greet("{\"name\":\"ada\",\"age\":300}") == "400 FST_ERR_VALIDATION body field 'age' must be u8"
+    assert greet("{\"age\":3}") == "400 FST_ERR_VALIDATION body field 'name' is required"
+    assert greet("{\"name\":\"ada\",\"name\":\"bob\"}").starts_with("400 FST_ERR_VALIDATION body field 'name'")
+}
+
+test "a body of the wrong kind is a 400" {
+    assert greet("[1]").starts_with("400 FST_ERR_VALIDATION body must be ")
+    assert greet("null").starts_with("400 FST_ERR_VALIDATION body must be ")
+    assert greet_as("text/plain", "ada").starts_with("400 FST_ERR_VALIDATION body must be ")
+    assert greet_as("image/png", "").starts_with("400 FST_ERR_VALIDATION body must be ")
+}
+
+test "a body that was not parsed is a 415" {
+    assert greet_as("image/png", "x").starts_with("415 FST_ERR_CTP_INVALID_MEDIA_TYPE ")
+}
+
+test "body_as sees what a hook put in the body" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.addHook(.PreValidation(.Fn(rename_user)))
+        assert app.post("/", .Fn(greet_user)).is_ok()
+        for content_type in ["application/json", "image/png"] {
+            let options = InjectOptions.new("POST", "/")
+            options.headers = [Header { name: "content-type", value: content_type.clone() }]
+            options.body = std.bytes.of_str("{\"name\":\"ada\"}")
+            assert app.inject(options).body == std.bytes.of_str("bob 18 nowhere")
+        }
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+priv fn echo_user(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send(q.body_as<NewUser>()?) }
+
+test "typed JSON goes both ways through the HTTP adapter" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.post("/", .Fn(echo_user)).is_ok()
+        let options = InjectOptions.new("POST", "/")
+        options.payload(NewUser { name: "ada \"é\"", age: 36, address: .Some(Address { city: "London" }) })
+        let reply = dispatch_loopback(app, options)
+        assert reply.status == 200
+        assert types_of(reply) == "application/json; charset=utf-8"
+        assert reply.body == options.body
+        assert Fastify.close(move app).is_ok()
+    }
+}
