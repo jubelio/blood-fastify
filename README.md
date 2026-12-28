@@ -5,8 +5,10 @@ A [Fastify](https://fastify.dev)-shaped HTTP framework for
 and typed decorations, served on several threads.
 
 > **Pre-alpha.** Blood itself is pre-alpha, and this API can change at any time.
-> Handlers are **synchronous**: a slow handler blocks every other connection on
-> its worker. There is no TLS, streaming, JSON, or schema validation.
+> Handlers are **synchronous**: a slow handler blocks the other connections on its
+> worker, while other workers keep serving. For handlers that wait on I/O, set
+> timeouts and raise `workers`. There is no TLS, streaming, JSON, or schema
+> validation.
 
 **Writing a plugin?** Read the
 [contract for external developers](docs.md#contract-for-external-developers)
