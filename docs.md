@@ -140,7 +140,10 @@ A not-found handler covers its scope's prefix, on whole segments: `/api` covers
 
 | Request | |
 |---|---|
-| `method`, `path`, `body` | `path` excludes the query string; `body` is raw bytes |
+| `method`, `path` | `path` excludes the query string |
+| `body` | the parsed body, a `std.json.Value`: see [JSON](#json) |
+| `body_as<T>()` | the parsed body as your own type |
+| `raw_body` | the bytes that were sent |
 | `query` | raw text after `?`, not decoded |
 | `param(name)` | a path parameter, not decoded |
 | `headers`, `header(name)` | in order with repeats; the lookup ignores case |
@@ -150,6 +153,7 @@ A not-found handler covers its scope's prefix, on whole segments: `/api` covers
 | Reply | |
 |---|---|
 | `code(status)`, `header(name, value)` | set the status, add a header |
+| `send(value)` | finish the reply with JSON, as `application/json; charset=utf-8` unless a `content-type` is set |
 | `send_text(text)` | finish the reply, as `text/plain; charset=utf-8` unless a `content-type` is set |
 | `send_bytes(bytes)` | finish the reply; without a `content-type`, clients get `application/octet-stream` |
 | `is_sent()`, `lateError()` | inspect it |
@@ -165,6 +169,58 @@ The status must be 200 to 599. The HTTP layer sets `content-length`, `connection
 that breaks these rules, or has a malformed header, becomes an
 `FST_ERR_REP_INVALID` error and goes to your error handler. Take care when copying
 headers from another response.
+
+### JSON
+
+<!-- source: examples/json.blood#json -->
+```blood
+@derive(std.Json)
+pub struct NewUser { pub name: str, pub age: u8 = 18 }
+
+@derive(std.Json)
+pub struct User { pub id: u64, pub name: str }
+
+priv fn create_user(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    // A wrong shape is a 400, sent by the error handler.
+    let user = request.body_as<NewUser>()?
+    reply.code(201)
+    reply.send(User { id: 1, name: user.name })
+}
+```
+
+In a test, `payload` sends JSON and `Reply.json` reads it:
+
+<!-- source: examples/json.blood#json-inject -->
+```blood
+let options = blood_fastify.InjectOptions.new("POST", "/users")
+options.payload(NewUser { name: "ada", age: 36 })
+let reply = app.inject(options)
+assert reply.status == 201
+assert reply.json<User>() is .Ok(user) && user.name == "ada"
+```
+
+The body is parsed after the `PreParsing` hooks and before the `PreValidation`
+hooks, so a malformed body never reaches your handler. This also happens on
+unmatched routes.
+
+| Request | `body` |
+|---|---|
+| `application/json` | the value; empty or malformed text is a 400 |
+| `text/plain` | a `Str` |
+| another content type, or none | `Null`; read `raw_body` |
+| any `GET`, `HEAD`, or `TRACE` | `Null` |
+
+`body_as` fails with a 400 if the shape is wrong, and with a 415 if there is a
+body but its content type is missing or not parsed. It converts `body` each time, so call it once.
+Fields with a default or an `Option` type may be missing, and unknown keys are
+skipped. See `blood show --docs std.Json` for the rules and for renaming keys.
+
+**Upgrading from a version without JSON:** `request.body` used to be the bytes, which
+are now `request.raw_body`. Default error and not-found replies used to be plain
+text and are now JSON, which the compiler cannot point out to you.
+
+`send("hi")` sends the JSON string `"hi"`, with its quotes. Use `send_text` for
+plain text.
 
 ### Decorations
 
@@ -218,8 +274,8 @@ service layer: see [Connection pools](#connection-pools).
 ## Lifecycle
 
 ```text
-onRequest -> preParsing -> preValidation -> validation -> preHandler
-          -> handler -> preSerialization -> onSend -> onResponse
+onRequest -> preParsing -> (body is parsed) -> preValidation -> validation
+          -> preHandler -> handler -> preSerialization -> onSend -> onResponse
 ```
 
 <!-- source: examples/lifecycle.blood#hooks -->
@@ -274,7 +330,13 @@ priv fn shop(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.Fastify
 `OnError` hooks can be called twice for one request, when `PreSerialization` or
 `OnSend` fails after an earlier error was handled.
 
-**The built-in error handler sends `error.message` to the client.** Set your own
+The built-in handler answers with JSON, as Fastify does:
+
+```json
+{"statusCode":409,"code":"SHOP_SOLD_OUT","error":"Conflict","message":"sold out"}
+```
+
+**It sends `error.message` to the client.** Set your own
 error handler if messages may contain internal details.
 
 ## Scoping
@@ -814,7 +876,8 @@ These have no test yet, so do not rely on them:
 
 ## Error codes
 
-Framework errors have status 500. Your own codes should use your package's prefix.
+Framework errors have status 500, except those about the request body, which show
+their status below. Your own codes should use your package's prefix.
 
 | Code | Likely cause | Fix |
 |---|---|---|
@@ -824,6 +887,11 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | `FST_ERR_HOOK_INVALID` | a close hook in `RouteOptions.hooks` | use `app.addHook` |
 | `FST_ERR_REP_ALREADY_SENT` | the reply was sent twice | return after sending |
 | `FST_ERR_REP_INVALID` | a status outside 200 to 599, or a header that cannot be sent | see [Request and reply](#request-and-reply) |
+| `FST_ERR_REP_NOT_JSON` | `Reply.json` in a test could not read the reply as that type | check the status and the type |
+| `FST_ERR_CTP_EMPTY_JSON_BODY` (400) | the content type is JSON but there is no body | send a body, or no content type |
+| `FST_ERR_CTP_INVALID_JSON_BODY` (400) | the body is not valid JSON, or is nested more than 128 deep | fix the client |
+| `FST_ERR_CTP_INVALID_MEDIA_TYPE` (415) | `body_as` was used on a body whose content type is missing or not parsed | send `application/json`, or read `raw_body` |
+| `FST_ERR_VALIDATION` (400) | the body does not have the shape that `body_as` asked for | the message names the field |
 | `FST_ERR_DEC_INVALID_NAME` | the key name is not `package/name` | add your package prefix |
 | `FST_ERR_DEC_ALREADY_PRESENT` | the name is visible in this scope; shared and locked names must be unique in the whole app | register the plugin once, at the outermost scope that needs it |
 | `FST_ERR_DEC_MISSING` | the plugin was not registered, was registered later, or used `register` | use `registerInline`, before the routes |
@@ -840,7 +908,9 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | Topic | Fastify | Here | Reason |
 |---|---|---|---|
 | Hooks added after a route | apply to it | do not | routes are snapshots; add hooks first |
-| `preSerialization` | skipped for strings and buffers | always runs | bodies are always bytes |
+| `preSerialization` | gets the object; skipped for strings and buffers | gets the encoded bytes; always runs | reply bodies are always bytes |
+| Unknown content types | 415 | `body` is `Null` and the bytes are in `raw_body` | there are no custom parsers |
+| `send` with a string | plain text | a quoted JSON string | use `send_text` |
 | `validation` hook | none | exists | there are no schemas |
 | Function decorations | supported | use functions or services | decorations cannot contain functions |
 | `HEAD` for a `GET` route | added automatically | register it | not built yet |
@@ -849,4 +919,4 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | Effects in handlers | anywhere | through `Handlers` layers | Blood effect rules |
 | Second send | logged | returned and recorded | no built-in logger |
 | Path parameters | `:id` | `{id}` | the same form as `pkg/http` |
-| Async, streaming, JSON, schemas | supported | none | not built yet |
+| Async, streaming, schemas | supported | none | not built yet |

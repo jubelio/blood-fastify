@@ -12,6 +12,24 @@ pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError {
     FastifyError { status: status, code: code.clone(), message: message.clone() }
 }
 
+/// The JSON of a default error reply, with Fastify's keys in Fastify's order.
+@derive(std.Json)
+priv struct ErrorBody {
+    pub statusCode: u16
+    pub code: str
+    /// The standard text for the status.
+    pub error: str
+    pub message: str
+}
+
+/// The JSON of the default not-found reply. Fastify's has no code and another order.
+@derive(std.Json)
+priv struct NotFoundBody {
+    pub message: str
+    pub error: str
+    pub statusCode: u16
+}
+
 pub struct Header {
     pub name: str
     pub value: str
@@ -34,6 +52,14 @@ pub struct InjectOptions {
 
 pub fn InjectOptions.new(method: str, path: str) -> InjectOptions {
     InjectOptions { method: method.clone(), path: path.clone(), headers: [], body: [] }
+}
+
+/// Set the body to `value` as JSON, and the content type unless one is already set.
+pub fn InjectOptions.payload<T: std.Json>(mut options: InjectOptions, value: T) {
+    if !has_content_type(options.headers) {
+        options.headers.push(Header { name: "content-type", value: "application/json" })
+    }
+    options.body = std.bytes.of_str(std.json.encode(value))
 }
 
 /// The response being built. The first send wins; see `lateError`.
@@ -67,11 +93,32 @@ pub fn Reply.header(mut reply: Reply, name: str, value: str) {
 
 /// Send text, as `text/plain; charset=utf-8` unless a content type is already set.
 pub fn Reply.send_text(mut reply: Reply, text: str) -> Result<(), FastifyError> {
-    let typed = reply.headers.any { h => h.name.eq_ignore_ascii_case("content-type") }
-    if !typed {
+    if !has_content_type(reply.headers) {
         reply.header("content-type", "text/plain; charset=utf-8")
     }
     reply.send_bytes(std.bytes.of_str(text))
+}
+
+/// Send `value` as JSON, as `application/json; charset=utf-8` unless a content type is
+/// already set. A `str` is sent as a quoted JSON string; use `send_text` for plain text.
+pub fn Reply.send<T: std.Json>(mut reply: Reply, value: T) -> Result<(), FastifyError> {
+    if !has_content_type(reply.headers) {
+        reply.header("content-type", "application/json; charset=utf-8")
+    }
+    reply.send_bytes(std.bytes.of_str(std.json.encode(value)))
+}
+
+/// Decode the body, for tests that use `inject`.
+pub fn Reply.json<T: std.Json>(reply: Reply) -> Result<T, FastifyError> {
+    let decoded = try { std.json.decode_bytes<T>(reply.body)? }
+    match move decoded {
+        .Ok(value) => .Ok(value)
+        .Err(bad) => .Err(fastify_error(500, "FST_ERR_REP_NOT_JSON", "the reply body cannot be read: ${bad.format()}"))
+    }
+}
+
+priv fn has_content_type(headers: Vec<Header>) -> bool {
+    headers.any { h => h.name.eq_ignore_ascii_case("content-type") }
 }
 
 /// Set the body and mark the reply sent. Fails, changing nothing, if it was already sent.

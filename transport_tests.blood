@@ -1,6 +1,6 @@
 namespace blood_fastify
 
-priv fn echo_body(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_bytes(q.body) }
+priv fn echo_body(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_bytes(q.raw_body) }
 priv fn echo_query(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("${q.path} ${q.query}") }
 priv fn echo_headers(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
     let found: Vec<str> = []
@@ -110,7 +110,7 @@ test "unmatched paths and methods use the not-found lifecycle" {
         for method in ["GET", "OPTIONS"] {
             let reply = dispatch_loopback(app, InjectOptions.new(method, "/echo"))
             assert reply.status == 404
-            assert reply.body == std.bytes.of_str("not found+scope")
+            assert reply.body == std.bytes.of_str("{\"message\":\"Route $method:/echo not found\",\"error\":\"Not Found\",\"statusCode\":404}+scope")
         }
         assert Fastify.close(move app).is_ok()
     }

@@ -11,6 +11,11 @@ priv fn body_of(app: Fastify, method: str, path: str) -> str needs { Handlers } 
     "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
 }
 
+/// What `body_of` returns for the default not-found reply.
+priv fn no_route(method: str, target: str) -> str {
+    "404 {\"message\":\"Route $method:$target not found\",\"error\":\"Not Found\",\"statusCode\":404}"
+}
+
 priv fn suffix_scope(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Ok(payload_plus(p, "+scope")) }
 priv fn suffix_route(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Ok(payload_plus(p, "+route")) }
 priv fn close_noop(s: Server) -> Result<(), FastifyError> { .Ok(()) }
@@ -29,7 +34,7 @@ test "every method helper registers its method" {
         for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
             assert body_of(app, method, "/r/7") == "200 $method 7"
         }
-        assert body_of(app, "TRACE", "/r/7") == "404 not found"
+        assert body_of(app, "TRACE", "/r/7") == no_route("TRACE", "/r/7")
         assert Fastify.close(move app).is_ok()
     }
 }
@@ -80,7 +85,7 @@ test "close hooks are refused on routes" {
             let options = RouteOptions { method: "GET", path: "/x", handler: .Fn(me), hooks: [hook.clone()] }
             assert code_of(app.route(options)) == "FST_ERR_HOOK_INVALID"
         }
-        assert body_of(app, "GET", "/x") == "404 not found"
+        assert body_of(app, "GET", "/x") == no_route("GET", "/x")
         assert Fastify.close(move app).is_ok()
     }
 }
@@ -102,5 +107,58 @@ test "ready finds an unserved id wherever it is used" {
             assert code_of(app.ready()) == "FST_ERR_HANDLER_MISSING"
             let _ = Fastify.close(move app)
         }
+    }
+}
+
+priv fn sold_out(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { .Err(fastify_error(409, "SHOP_SOLD_OUT", "sold out")) }
+priv fn quoted_error(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { .Err(fastify_error(400, "TEST_QUOTED", "say \"hi\"\nthen leave")) }
+priv fn text_errors(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.code(e.status)
+    r.send_text("custom ${e.code}")
+}
+
+@derive(std.Json)
+priv struct AnyError { pub statusCode: u16, pub message: str }
+
+test "a default error reply is JSON" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/buy", .Fn(sold_out)).is_ok()
+        assert body_of(app, "GET", "/buy") == "409 {\"statusCode\":409,\"code\":\"SHOP_SOLD_OUT\",\"error\":\"Conflict\",\"message\":\"sold out\"}"
+        assert types_of(app.inject(InjectOptions.new("GET", "/buy"))) == "application/json; charset=utf-8"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a default error reply escapes its message" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/", .Fn(quoted_error)).is_ok()
+        let message = match app.inject(InjectOptions.new("GET", "/")).json<AnyError>() {
+            .Ok(error) => error.message.clone()
+            .Err(error) => error.message.clone()
+        }
+        assert message == "say \"hi\"\nthen leave"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a default not-found reply is JSON and names the whole target" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert body_of(app, "GET", "/nope") == "404 {\"message\":\"Route GET:/nope not found\",\"error\":\"Not Found\",\"statusCode\":404}"
+        assert body_of(app, "POST", "/nope?a=1") == "404 {\"message\":\"Route POST:/nope?a=1 not found\",\"error\":\"Not Found\",\"statusCode\":404}"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a custom error handler still answers in its own format" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.setErrorHandler(.Fn(text_errors))
+        assert app.get("/buy", .Fn(sold_out)).is_ok()
+        assert body_of(app, "GET", "/buy") == "409 custom SHOP_SOLD_OUT"
+        assert types_of(app.inject(InjectOptions.new("GET", "/buy"))) == "text/plain; charset=utf-8"
+        assert Fastify.close(move app).is_ok()
     }
 }

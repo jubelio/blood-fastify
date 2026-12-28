@@ -14,6 +14,7 @@ blood run examples.main    # the quickstart server, on port 3000
 |---|---|---|
 | `quickstart.blood` | an application, testing with `inject`, and a server that stops on Ctrl-C with `serve` | [Quickstart](../docs.md#quickstart) |
 | `routing.blood` | parameters, precedence, raw bodies, a not-found handler | [Routes](../docs.md#routes) |
+| `json.blood` | a typed JSON body and reply | [JSON](../docs.md#json) |
 | `lifecycle.blood` | answering early, changing the body, handling errors | [Lifecycle](../docs.md#lifecycle) |
 | `plugins.blood` | options, prefixes, `register` and `registerInline` | [Scoping](../docs.md#scoping) |
 | `services.blood` | a handler that does I/O through a service, tested with a fake | [Building a plugin package](../docs.md#building-a-plugin-package) |

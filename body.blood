@@ -1,0 +1,63 @@
+namespace blood_fastify
+
+/// Fill `request.body` from `raw_body`, by content type. Runs between the
+/// `PreParsing` and `PreValidation` hooks.
+priv fn parse_body(mut request: Request) -> Result<(), FastifyError> {
+    if request.method == "GET" || request.method == "HEAD" || request.method == "TRACE" {
+        return .Ok(())
+    }
+    match media_type(request) {
+        "application/json" => {
+            if request.raw_body.is_empty() {
+                return .Err(fastify_error(400, "FST_ERR_CTP_EMPTY_JSON_BODY", "Body cannot be empty when content-type is set to 'application/json'"))
+            }
+            let parsed = try { std.json.decode_bytes<std.json.Value>(request.raw_body)? }
+            match move parsed {
+                .Ok(value) => { request.body = value }
+                .Err(_) => {
+                    return .Err(fastify_error(400, "FST_ERR_CTP_INVALID_JSON_BODY", "Body is not valid JSON but content-type is set to 'application/json'"))
+                }
+            }
+        }
+        "text/plain" => { request.body = .Str(std.text.from_utf8_lossy(request.raw_body)) }
+        _ => { request.unsupported = !request.raw_body.is_empty() }
+    }
+    .Ok(())
+}
+
+/// The content type in lower case without parameters, or empty.
+priv fn media_type(request: Request) -> str {
+    let value = request.header("content-type") ?? ""
+    let end = value.find(";") ?? value.len()
+    std.text.ascii_lower_str(value[0..end].trim())
+}
+
+/// `body` as your own type, including what hooks changed in it. The error is a 400 if
+/// the shape is wrong, or a 415 if the content type is one that is not parsed.
+pub fn Request.body_as<T: std.Json>(request: Request) -> Result<T, FastifyError> {
+    if request.unsupported && request.body is .Null {
+        return .Err(fastify_error(415, "FST_ERR_CTP_INVALID_MEDIA_TYPE", "Unsupported Media Type"))
+    }
+    let decoded = try { std.json.decode<T>(std.json.encode(request.body))? }
+    match move decoded {
+        .Ok(value) => .Ok(value)
+        .Err(bad) => .Err(fastify_error(400, "FST_ERR_VALIDATION", shape_message(request.body, bad)))
+    }
+}
+
+/// Goes to the client, so it leaves out our type names, and the byte offset, which is
+/// not one in the client's text.
+priv fn shape_message(body: std.json.Value, bad: std.json.Bad) -> str {
+    let subject = match bad.path() {
+        .Some(name) => "body field '$name'"
+        .None => "body"
+    }
+    if bad.found == .Missing || body is .Null {
+        return "$subject is required"
+    }
+    match bad.expected {
+        "a unique field" => "$subject is given twice"
+        "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => "$subject must be ${bad.expected}"
+        _ => "$subject has the wrong type"
+    }
+}

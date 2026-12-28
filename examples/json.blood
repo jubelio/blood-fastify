@@ -1,0 +1,33 @@
+namespace examples
+
+// docs:start json
+@derive(std.Json)
+pub struct NewUser { pub name: str, pub age: u8 = 18 }
+
+@derive(std.Json)
+pub struct User { pub id: u64, pub name: str }
+
+priv fn create_user(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    // A wrong shape is a 400, sent by the error handler.
+    let user = request.body_as<NewUser>()?
+    reply.code(201)
+    reply.send(User { id: 1, name: user.name })
+}
+// docs:end json
+
+test "JSON in, JSON out" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert app.post("/users", .Fn(create_user)).is_ok()
+        // docs:start json-inject
+        let options = blood_fastify.InjectOptions.new("POST", "/users")
+        options.payload(NewUser { name: "ada", age: 36 })
+        let reply = app.inject(options)
+        assert reply.status == 201
+        assert reply.json<User>() is .Ok(user) && user.name == "ada"
+        // docs:end json-inject
+        options.body = std.bytes.of_str("{\"age\":36}")
+        assert app.inject(options).status == 400
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

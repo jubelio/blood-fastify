@@ -170,8 +170,9 @@ pub fn Fastify.head(mut app: Fastify, path: str, handler: RequestTarget) -> Resu
 pub fn Fastify.options(mut app: Fastify, path: str, handler: RequestTarget) -> Result<(), FastifyError> { add_route(mut app, "OPTIONS", path, handler) }
 
 priv fn default_not_found(mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+    let target = if request.query.is_empty() { request.path.clone() } else { "${request.path}?${request.query}" }
     reply.code(404)
-    reply.send_text("not found")
+    reply.send(NotFoundBody { message: "Route ${request.method}:$target not found", error: http.reason(404), statusCode: 404 })
 }
 
 priv fn run_request(options: InjectOptions, params: Vec<PathParam>, server: Server, hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>) -> Reply needs { Handlers } {

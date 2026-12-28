@@ -89,7 +89,7 @@ test "a plugin can require another package's decoration" {
     provide { Handlers.Empty } {
         let app = fastify()
         assert code_of(app.register(needs_counter, NoOptions {})) == "FST_ERR_DEC_MISSING"
-        assert body_of(app, "GET", "/dependent") == "404 not found"
+        assert body_of(app, "GET", "/dependent") == no_route("GET", "/dependent")
         assert app.decorate(counter_key(), Counter { n: 3 }).is_ok()
         assert app.register(needs_counter, NoOptions {}).is_ok()
         assert body_of(app, "GET", "/dependent") == "200 n=3"
@@ -103,7 +103,7 @@ test "a failed plugin changes nothing, even after nested success" {
         assert app.get("/keep", .Fn(me)).is_ok()
         assert code_of(app.registerInline(failing_plugin, Prefix { version: 1 })) == "PLUGIN"
         assert !app.hasDecorator(counter_key())
-        assert body_of(app, "GET", "/n") == "404 not found"
+        assert body_of(app, "GET", "/n") == no_route("GET", "/n")
         assert body_of(app, "GET", "/keep") == "200 me"
         // Names, including app-wide shared ones, are free again.
         assert app.registerInline(full_plugin, Prefix { version: 1 }).is_ok()
@@ -157,7 +157,7 @@ test "the longest matching prefix answers unmatched requests" {
         let app = fastify()
         assert app.register(missing_plugin, Prefix { version: 1 }).is_ok()
         assert body_of(app, "GET", "/v1/none") == "404 child missing+child"
-        assert body_of(app, "GET", "/v10/none") == "404 not found"
+        assert body_of(app, "GET", "/v10/none") == no_route("GET", "/v10/none")
         assert app.setNotFoundHandler(.Fn(root_missing)).is_ok()
         assert body_of(app, "GET", "/v10/none") == "404 root missing"
         assert body_of(app, "BREW", "/v1") == "404 child missing+child"

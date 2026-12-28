@@ -9,9 +9,15 @@ pub linear struct Request {
     pub query: str
     pub params: Vec<PathParam>
     pub headers: Vec<Header>
-    pub body: Vec<u8>
+    /// The parsed body: any JSON value, a `Str` for `text/plain`, otherwise `Null`.
+    /// Set after the `PreParsing` hooks. Read it as your own type with `body_as`.
+    pub body: std.json.Value
+    /// The bytes that were sent. A `PreParsing` hook may replace them.
+    pub raw_body: Vec<u8>
     /// Decorations of the scope that handles this request.
     pub server: Server
+    /// There is a body, but of a type that is not parsed.
+    priv unsupported: bool
     priv locals: Server
     priv owned: Vec<OwnedDecorator>
 }
@@ -24,8 +30,10 @@ priv fn request_new(options: InjectOptions, params: Vec<PathParam>, server: Serv
         query: query,
         params: params.clone(),
         headers: options.headers.clone(),
-        body: options.body.clone(),
+        body: .Null,
+        raw_body: options.body.clone(),
         server: server.clone(),
+        unsupported: false,
         locals: server_new(),
         owned: Vec.new_linear<OwnedDecorator>(),
     }

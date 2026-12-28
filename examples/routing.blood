@@ -8,7 +8,7 @@ priv fn show_me(mut request: blood_fastify.Request, mut reply: blood_fastify.Rep
 }
 priv fn echo(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     reply.code(201)
-    reply.send_bytes(request.body)
+    reply.send_bytes(request.raw_body)
 }
 priv fn missing(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     reply.code(404)
