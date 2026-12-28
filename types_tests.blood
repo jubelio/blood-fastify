@@ -40,3 +40,71 @@ priv fn error_code(result: Result<(), FastifyError>) -> str {
         .Err(error) => error.code.clone()
     }
 }
+
+@derive(std.Json)
+priv struct Person { pub id: u64, pub name: str }
+
+test "send answers with JSON" {
+    let reply = Reply.new()
+    reply.send(Person { id: 1, name: "ada" })?
+    assert reply.body == std.bytes.of_str("{\"id\":1,\"name\":\"ada\"}")
+    assert types_of(reply) == "application/json; charset=utf-8"
+    assert reply.is_sent()
+}
+
+test "send keeps a content type that is already set" {
+    let reply = Reply.new()
+    reply.header("Content-Type", "application/problem+json")
+    reply.send(Person { id: 1, name: "ada" })?
+    assert types_of(reply) == "application/problem+json"
+}
+
+test "send after a sent reply is refused and changes nothing" {
+    let reply = Reply.new()
+    reply.send_bytes([1u8])?
+    assert error_code(reply.send(Person { id: 1, name: "ada" })) == "FST_ERR_REP_ALREADY_SENT"
+    assert reply.body == [1u8]
+    assert reply.headers.is_empty()
+}
+
+test "send quotes a string" {
+    let reply = Reply.new()
+    reply.send("hi")?
+    assert reply.body == std.bytes.of_str("\"hi\"")
+}
+
+test "a reply body reads back as a typed value" {
+    let reply = Reply.new()
+    reply.send(Person { id: 7, name: "ada" })?
+    let person = reply.json<Person>()?
+    assert person.id == 7
+    assert person.name == "ada"
+}
+
+test "reading a reply that is not JSON fails" {
+    let reply = Reply.new()
+    reply.send_text("not json")?
+    let .Err(error) = reply.json<Person>() else {
+        assert false
+        return
+    }
+    assert error.status == 500
+    assert error.code == "FST_ERR_REP_NOT_JSON"
+}
+
+test "payload sets a JSON body and content type" {
+    let options = InjectOptions.new("POST", "/")
+    options.payload(Person { id: 1, name: "ada" })
+    assert options.body == std.bytes.of_str("{\"id\":1,\"name\":\"ada\"}")
+    assert options.headers.len() == 1
+    assert options.headers[0].name == "content-type"
+    assert options.headers[0].value == "application/json"
+}
+
+test "payload keeps a content type that is already set" {
+    let options = InjectOptions.new("POST", "/")
+    options.headers = [Header { name: "Content-Type", value: "text/plain" }]
+    options.payload(1u64)
+    assert options.headers.len() == 1
+    assert options.headers[0].value == "text/plain"
+}
