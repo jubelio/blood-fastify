@@ -210,10 +210,14 @@ unmatched routes.
 | another content type, or none | `Null`; read `raw_body` |
 | any `GET`, `HEAD`, or `TRACE` | `Null` |
 
-`body_as` fails with a 400 if the shape is wrong, and with a 415 if the body has a
-content type that is not parsed. It converts `body` each time, so call it once.
+`body_as` fails with a 400 if the shape is wrong, and with a 415 if there is a
+body but its content type is missing or not parsed. It converts `body` each time, so call it once.
 Fields with a default or an `Option` type may be missing, and unknown keys are
 skipped. See `blood show --docs std.Json` for the rules and for renaming keys.
+
+**Upgrading from a version without JSON:** `request.body` used to be the bytes, which
+are now `request.raw_body`. Default error and not-found replies used to be plain
+text and are now JSON, which the compiler cannot point out to you.
 
 `send("hi")` sends the JSON string `"hi"`, with its quotes. Use `send_text` for
 plain text.
@@ -886,7 +890,7 @@ their status below. Your own codes should use your package's prefix.
 | `FST_ERR_REP_NOT_JSON` | `Reply.json` in a test could not read the reply as that type | check the status and the type |
 | `FST_ERR_CTP_EMPTY_JSON_BODY` (400) | the content type is JSON but there is no body | send a body, or no content type |
 | `FST_ERR_CTP_INVALID_JSON_BODY` (400) | the body is not valid JSON, or is nested more than 128 deep | fix the client |
-| `FST_ERR_CTP_INVALID_MEDIA_TYPE` (415) | `body_as` was used on a content type that is not parsed | send `application/json`, or read `raw_body` |
+| `FST_ERR_CTP_INVALID_MEDIA_TYPE` (415) | `body_as` was used on a body whose content type is missing or not parsed | send `application/json`, or read `raw_body` |
 | `FST_ERR_VALIDATION` (400) | the body does not have the shape that `body_as` asked for | the message names the field |
 | `FST_ERR_DEC_INVALID_NAME` | the key name is not `package/name` | add your package prefix |
 | `FST_ERR_DEC_ALREADY_PRESENT` | the name is visible in this scope; shared and locked names must be unique in the whole app | register the plugin once, at the outermost scope that needs it |

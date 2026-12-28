@@ -200,18 +200,22 @@ test "a wrong shape is a 400 that names the field" {
     assert greet("{\"name\":\"ada\",\"age\":\"x\"}") == "400 FST_ERR_VALIDATION body field 'age' must be u8"
     assert greet("{\"name\":\"ada\",\"age\":300}") == "400 FST_ERR_VALIDATION body field 'age' must be u8"
     assert greet("{\"age\":3}") == "400 FST_ERR_VALIDATION body field 'name' is required"
-    assert greet("{\"name\":\"ada\",\"name\":\"bob\"}").starts_with("400 FST_ERR_VALIDATION body field 'name'")
+    assert greet("{\"name\":\"ada\",\"name\":\"bob\"}") == "400 FST_ERR_VALIDATION body field 'name' is given twice"
 }
 
-test "a body of the wrong kind is a 400" {
-    assert greet("[1]").starts_with("400 FST_ERR_VALIDATION body must be ")
-    assert greet("null").starts_with("400 FST_ERR_VALIDATION body must be ")
-    assert greet_as("text/plain", "ada").starts_with("400 FST_ERR_VALIDATION body must be ")
-    assert greet_as("image/png", "").starts_with("400 FST_ERR_VALIDATION body must be ")
+test "a body of the wrong kind is a 400 that does not name our types" {
+    assert greet("[1]") == "400 FST_ERR_VALIDATION body has the wrong type"
+    assert greet_as("text/plain", "ada") == "400 FST_ERR_VALIDATION body has the wrong type"
+    assert greet("{\"name\":\"ada\",\"address\":3}") == "400 FST_ERR_VALIDATION body field 'address' has the wrong type"
+}
+
+test "a missing body is a 400 that says so" {
+    assert greet("null") == "400 FST_ERR_VALIDATION body is required"
+    assert greet_as("image/png", "") == "400 FST_ERR_VALIDATION body is required"
 }
 
 test "a body that was not parsed is a 415" {
-    assert greet_as("image/png", "x").starts_with("415 FST_ERR_CTP_INVALID_MEDIA_TYPE ")
+    assert greet_as("image/png", "x") == "415 FST_ERR_CTP_INVALID_MEDIA_TYPE Unsupported Media Type"
 }
 
 test "body_as sees what a hook put in the body" {

@@ -1,6 +1,6 @@
 # JSON request and reply design
 
-Status: awaiting approval. "My call" marks a choice the author made and the owner has not yet confirmed.
+Status: approved 2026-12-28 and built. "My call" marks a choice the author made.
 
 ## Intent
 

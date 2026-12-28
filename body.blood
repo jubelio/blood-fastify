@@ -41,15 +41,23 @@ pub fn Request.body_as<T: std.Json>(request: Request) -> Result<T, FastifyError>
     let decoded = try { std.json.decode<T>(std.json.encode(request.body))? }
     match move decoded {
         .Ok(value) => .Ok(value)
-        .Err(bad) => .Err(fastify_error(400, "FST_ERR_VALIDATION", shape_message(bad)))
+        .Err(bad) => .Err(fastify_error(400, "FST_ERR_VALIDATION", shape_message(request.body, bad)))
     }
 }
 
-/// Leaves out the byte offset, which is not one in the client's text.
-priv fn shape_message(bad: std.json.Bad) -> str {
+/// Goes to the client, so it leaves out our type names, and the byte offset, which is
+/// not one in the client's text.
+priv fn shape_message(body: std.json.Value, bad: std.json.Bad) -> str {
     let subject = match bad.path() {
         .Some(name) => "body field '$name'"
         .None => "body"
     }
-    if bad.found == .Missing { "$subject is required" } else { "$subject must be ${bad.expected}" }
+    if bad.found == .Missing || body is .Null {
+        return "$subject is required"
+    }
+    match bad.expected {
+        "a unique field" => "$subject is given twice"
+        "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => "$subject must be ${bad.expected}"
+        _ => "$subject has the wrong type"
+    }
 }
