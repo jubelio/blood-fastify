@@ -1,0 +1,87 @@
+namespace blood_fastify
+
+/// Serves `app` through `pkg/http`. It registers no `pkg/http` routes: every
+/// request, matched or not, goes through our own router and lifecycle.
+priv layer HttpApp(app: view Fastify): http.App needs { Handlers } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(options) = read_request(req) else {
+            return http.Response.bytes(400, std.bytes.of_str("request target or header is not UTF-8"))
+        }
+        write_response(app.inject(options))
+    }
+}
+
+/// Copy a wire request, or `.None` if its target or headers are not UTF-8.
+priv fn read_request(req: http.Request) -> Option<InjectOptions> {
+    let .Some(path) = utf8(req.path()) else { return .None }
+    let .Some(query) = utf8(req.query()) else { return .None }
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let .Some(lines) = utf8(req.rx.view_of()[start..start + span.len.to_u64()]) else { return .None }
+    let options = InjectOptions.new(http.method_name(req.method()), if query.is_empty() { path } else { "$path?$query" })
+    for line in lines.lines() {
+        let at = line.find(":") ?? 0
+        if at > 0 {
+            options.headers.push(Header { name: line[0..at].clone(), value: line[at + 1..line.len()].trim() })
+        }
+    }
+    options.body.push_bytes(req.body_bytes())
+    .Some(options)
+}
+
+priv fn utf8(bytes: [u8]) -> Option<str> {
+    let text = try { std.bytes.to_str(bytes)? }
+    text.ok()
+}
+
+priv fn write_response(reply: Reply) -> http.Response {
+    let headers = http.HeaderBuf.new()
+    for header in reply.headers {
+        if !headers.push(header.name, header.value) {
+            return http.Response.bytes(500, std.bytes.of_str("invalid response header"))
+        }
+    }
+    http.Response.bytes(reply.status, reply.body.clone()).with_headers(move headers)
+}
+
+/// Dispatch through `pkg/http` in memory, exercising the same adapter as `listen`.
+pub fn dispatch_loopback(app: Fastify, options: InjectOptions) -> Reply needs { Handlers } {
+    let method = match http.derive.method_named(options.method) {
+        .Some(known) => known
+        // pkg/http cannot carry an unknown method.
+        .None => { return app.inject(options) }
+    }
+    let outgoing = http.ClientRequest.new(method, "http://local${options.path}").with_bytes_body(options.body.clone())
+    try {
+        for header in options.headers {
+            outgoing = outgoing.with_added_header(header.name, header.value)?
+        }
+    } catch {
+        error => { return plain_reply(400, "invalid request header: $error") }
+    }
+    provide { HttpApp(app), http.Call.Loopback } {
+        try {
+            let response = http.Call.execute(outgoing)?
+            let reply = Reply.new()
+            reply.status = response.status
+            for header in response.headers.entries() {
+                reply.header(header.name, std.bytes.to_str(header.value) ?? "")
+            }
+            reply.body = response.body.clone()
+            reply.sent = true
+            reply
+        } catch {
+            error => plain_reply(500, "loopback transport failed: $error")
+        }
+    }
+}
+
+priv fn plain_reply(status: u16, text: str) -> Reply {
+    let reply = Reply.new()
+    reply.status = status
+    reply.body = std.bytes.of_str(text)
+    reply.sent = true
+    reply
+}

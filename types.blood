@@ -26,6 +26,7 @@ pub struct PathParam {
 /// A request to dispatch without a socket.
 pub struct InjectOptions {
     pub method: str
+    /// May include a query string after `?`.
     pub path: str
     pub headers: Vec<Header>
     pub body: Vec<u8>

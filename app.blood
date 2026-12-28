@@ -178,7 +178,8 @@ priv fn run_request(options: InjectOptions, params: Vec<PathParam>, server: Serv
 
 /// Dispatch one request through the router and lifecycle. Always returns a sent reply.
 pub fn Fastify.inject(app: Fastify, options: InjectOptions) -> Reply needs { Handlers } {
-    let segments = options.path.split("/")
+    let (path, _) = split_query(options.path)
+    let segments = path.split("/")
     let best: Option<u64> = .None
     let params: Vec<PathParam> = []
     for i in 0..app.routes.len() {

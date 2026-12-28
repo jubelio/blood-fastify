@@ -3,7 +3,10 @@ namespace blood_fastify
 /// One request. Only the framework creates and releases these.
 pub linear struct Request {
     pub method: str
+    /// Without the query string.
     pub path: str
+    /// The raw text after `?`, or empty.
+    pub query: str
     pub params: Vec<PathParam>
     pub headers: Vec<Header>
     pub body: Vec<u8>
@@ -14,9 +17,11 @@ pub linear struct Request {
 }
 
 priv fn request_new(options: InjectOptions, params: Vec<PathParam>, server: Server) -> Request {
+    let (path, query) = split_query(options.path)
     Request {
         method: options.method.clone(),
-        path: options.path.clone(),
+        path: path,
+        query: query,
         params: params.clone(),
         headers: options.headers.clone(),
         body: options.body.clone(),
@@ -24,6 +29,12 @@ priv fn request_new(options: InjectOptions, params: Vec<PathParam>, server: Serv
         locals: server_new(),
         owned: Vec.new_linear<OwnedDecorator>(),
     }
+}
+
+priv fn split_query(target: str) -> (str, str) {
+    let at = target.find("?") ?? target.len()
+    let query = if at < target.len() { target[at + 1..target.len()].clone() } else { "" }
+    (target[0..at].clone(), query)
 }
 
 /// Release the request's own decorations.
