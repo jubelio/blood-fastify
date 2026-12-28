@@ -1,0 +1,90 @@
+namespace blood_fastify
+
+priv fn pure_handler(mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+    reply.send_text("pure ${request.path}")
+}
+
+priv fn failing_handler(mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+    .Err(fastify_error(418, "TEAPOT", "no coffee"))
+}
+
+/// Reaches a host service, which a stored function cannot do.
+priv layer ClockHandlers: Handlers needs { Handlers, std.sys.Clock } {
+    fn has(id: str) -> bool { id == "clock/now" || Handlers.has(id) }
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+        if id == "clock/now" {
+            return reply.send_text("now ${std.sys.Clock.now()}")
+        }
+        Handlers.run(id, mut request, mut reply)
+    }
+    ..
+}
+
+priv layer NameHandlers: Handlers needs { Handlers } {
+    fn has(id: str) -> bool { id == "name/get" || Handlers.has(id) }
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+        if id == "name/get" {
+            return reply.send_text("name")
+        }
+        Handlers.run(id, mut request, mut reply)
+    }
+    fn transform(id: str, request: Request, payload: Vec<u8>) -> Result<Vec<u8>, FastifyError> {
+        if id == "name/get" {
+            let result = payload.clone()
+            result.push(33u8)
+            return .Ok(result)
+        }
+        Handlers.transform(id, request, payload)
+    }
+    ..
+}
+
+/// Run `target` against a new request; the body on success, the error code on failure.
+priv fn outcome(target: RequestTarget) -> str needs { Handlers } {
+    let request = request_new(InjectOptions.new("GET", "/x"), [], server_new())
+    let reply = Reply.new()
+    let result = call_request(target, mut request, mut reply)
+    request_release(move request)
+    match result {
+        .Ok(_) => std.bytes.to_str(reply.body) ?? "not text"
+        .Err(error) => error.code.clone()
+    }
+}
+
+test "function targets run and return their errors" {
+    provide { Handlers.Empty } {
+        assert outcome(.Fn(pure_handler)) == "pure /x"
+        assert outcome(.Fn(failing_handler)) == "TEAPOT"
+    }
+}
+
+test "each layer in the chain serves its own handlers" {
+    provide { Handlers.Empty, ClockHandlers, NameHandlers, std.sys.Clock.Fixed } {
+        assert outcome(.Service("clock/now")) == "now 0"
+        assert outcome(.Service("name/get")) == "name"
+        assert Handlers.has("clock/now")
+        assert Handlers.has("name/get")
+        assert !Handlers.has("other/get")
+    }
+}
+
+test "an id no layer serves is an error for every fallible kind" {
+    provide { Handlers.Empty, ClockHandlers, std.sys.Clock.Fixed } {
+        assert outcome(.Service("other/get")) == "FST_ERR_HANDLER_MISSING"
+        let request = request_new(InjectOptions.new("GET", "/x"), [], server_new())
+        let reply = Reply.new()
+        assert code_of(call_payload(.Service("other/get"), request, [1u8])) == "FST_ERR_HANDLER_MISSING"
+        assert code_of(call_error(.Service("other/get"), fastify_error(500, "X", "x"), mut request, mut reply)) == "FST_ERR_HANDLER_MISSING"
+        assert code_of(call_close(.Service("other/get"), server_new())) == "FST_ERR_HANDLER_MISSING"
+        request_release(move request)
+    }
+}
+
+test "layers that omit an operation forward it" {
+    provide { Handlers.Empty, NameHandlers, ClockHandlers, std.sys.Clock.Fixed } {
+        let request = request_new(InjectOptions.new("GET", "/x"), [], server_new())
+        let result = call_payload(.Service("name/get"), request, [1u8])
+        request_release(move request)
+        assert result.ok() == .Some([1u8, 33u8])
+    }
+}

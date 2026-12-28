@@ -1,0 +1,135 @@
+namespace blood_fastify
+
+// Each target is a plain function, or an id served by a `Handlers` layer.
+// Only `.Service` handlers can use services.
+
+/// A route handler, not-found handler, or request hook.
+pub enum RequestTarget {
+    Fn(fn(mut Request, mut Reply) -> Result<(), FastifyError>)
+    Service(str)
+}
+
+/// Returns the body to use instead.
+pub enum PayloadTarget {
+    Fn(fn(Request, Vec<u8>) -> Result<Vec<u8>, FastifyError>)
+    Service(str)
+}
+
+/// Answers a failed request. An `Err` goes to the next outer error handler.
+pub enum ErrorTarget {
+    Fn(fn(FastifyError, mut Request, mut Reply) -> Result<(), FastifyError>)
+    Service(str)
+}
+
+pub enum ErrorObserver {
+    Fn(fn(FastifyError, Request) -> ())
+    Service(str)
+}
+
+pub enum ResponseObserver {
+    Fn(fn(Request, Reply) -> ())
+    Service(str)
+}
+
+pub enum CloseTarget {
+    Fn(fn(Server) -> Result<(), FastifyError>)
+    Service(str)
+}
+
+pub enum Hook {
+    OnRequest(RequestTarget)
+    PreParsing(RequestTarget)
+    PreValidation(RequestTarget)
+    Validation(RequestTarget)
+    PreHandler(RequestTarget)
+    PreSerialization(PayloadTarget)
+    OnSend(PayloadTarget)
+    /// Sees the original error. Cannot change it or send.
+    OnError(ErrorObserver)
+    /// Sees the finished reply.
+    OnResponse(ResponseObserver)
+    /// Runs on every app instance, on its own thread.
+    OnClose(CloseTarget)
+    /// Runs once per process, after every worker has closed.
+    OnSharedClose(CloseTarget)
+}
+
+/// Handlers that need services. A plugin package exports a layer that serves its
+/// own ids, passes other ids to the outer `Handlers`, and ends with `..`.
+pub shareable service Handlers {
+    fn has(id: str) -> bool;
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> from {};
+    fn transform(id: str, request: Request, payload: Vec<u8>) -> Result<Vec<u8>, FastifyError> from {};
+    fn handle_error(id: str, error: FastifyError, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> from {};
+    fn observe_error(id: str, error: FastifyError, request: Request);
+    fn observe_response(id: str, request: Request, reply: Reply);
+    fn close(id: str, server: Server) -> Result<(), FastifyError> from {};
+}
+
+/// The end of every chain: serves nothing.
+pub layer Handlers.Empty: Handlers {
+    fn has(id: str) -> bool { false }
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> { .Err(handler_missing(id)) }
+    fn transform(id: str, request: Request, payload: Vec<u8>) -> Result<Vec<u8>, FastifyError> { .Err(handler_missing(id)) }
+    fn handle_error(id: str, error: FastifyError, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> { .Err(handler_missing(id)) }
+    fn observe_error(id: str, error: FastifyError, request: Request) {}
+    fn observe_response(id: str, request: Request, reply: Reply) {}
+    fn close(id: str, server: Server) -> Result<(), FastifyError> { .Err(handler_missing(id)) }
+}
+
+priv fn handler_missing(id: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_HANDLER_MISSING", "no provided Handlers layer serves '$id'")
+}
+
+/// Own the result of a stored function, whose error may otherwise count as borrowed.
+priv fn owned_unit(result: Result<(), FastifyError>) -> Result<(), FastifyError> {
+    match result {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+priv fn call_request(target: RequestTarget, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> needs { Handlers } {
+    match target {
+        .Fn(f) => owned_unit(f(mut request, mut reply))
+        .Service(id) => Handlers.run(id, mut request, mut reply)
+    }
+}
+
+priv fn call_payload(target: PayloadTarget, request: Request, payload: Vec<u8>) -> Result<Vec<u8>, FastifyError> needs { Handlers } {
+    match target {
+        .Fn(f) => match f(request, payload) {
+            .Ok(replaced) => .Ok(replaced.clone())
+            .Err(error) => .Err(error.clone())
+        }
+        .Service(id) => Handlers.transform(id, request, payload)
+    }
+}
+
+priv fn call_error(target: ErrorTarget, error: FastifyError, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> needs { Handlers } {
+    match target {
+        .Fn(f) => owned_unit(f(error, mut request, mut reply))
+        .Service(id) => Handlers.handle_error(id, error, mut request, mut reply)
+    }
+}
+
+priv fn call_error_observer(target: ErrorObserver, error: FastifyError, request: Request) needs { Handlers } {
+    match target {
+        .Fn(f) => f(error, request)
+        .Service(id) => Handlers.observe_error(id, error, request)
+    }
+}
+
+priv fn call_response_observer(target: ResponseObserver, request: Request, reply: Reply) needs { Handlers } {
+    match target {
+        .Fn(f) => f(request, reply)
+        .Service(id) => Handlers.observe_response(id, request, reply)
+    }
+}
+
+priv fn call_close(target: CloseTarget, server: Server) -> Result<(), FastifyError> needs { Handlers } {
+    match target {
+        .Fn(f) => owned_unit(f(server))
+        .Service(id) => Handlers.close(id, server)
+    }
+}
