@@ -99,7 +99,7 @@ A handler that trapped ended the whole process with status 101, dropping every c
 1. Correct `docs.md` and the spec: a pool belongs in a service layer, not in `decorateShared`.
 2. Document pool sizing, `statement_timeout`, read deadlines, checking idle connections, and that a trap ends the process.
 3. Keep the "raise `workers`" advice, but say that it only reduces blocking.
-4. Add a `blocking` option to `listen` once the compiler accepts that path, or accept a patched copy until then. Report the compiler error upstream.
+4. Add a `blocking` option to `listen` once the compiler accepts that path, or accept a patched copy until then. The compiler error is reported as [anomalyco/blood#10445](https://github.com/anomalyco/blood/issues/10445).
 
 ## Compiler bug
 
@@ -121,7 +121,7 @@ The program that was built also gave `Hello` a `needs` clause for a small servic
 Checked 2026-12-28 against `anomalyco/blood`:
 
 - **0.0.25 is the latest release.** 0.0.26 is being prepared on `main`.
-- **This compiler bug:** no matching report or fix found by searching issues and commit titles. Issue 1684 (open) is similar: `UseUninit` involving a struct that holds an `fn` pointer. Unreleased compiler code was not built or tested.
+- **This compiler bug:** filed as [anomalyco/blood#10445](https://github.com/anomalyco/blood/issues/10445), after finding no matching report or fix in issues and commit titles. Issue 1684 (open) is similar: `UseUninit` involving a struct that holds an `fn` pointer. Unreleased compiler code was not built or tested.
 - **No query timeout in `pkg/pg`:** issue 3804, open.
 - **A trap in one handler ends the server:** issue 960, open.
 - **Unreleased `pkg/http` fixes** include stricter read deadlines for partial request headers and different parameter names on different routes.
