@@ -18,7 +18,6 @@ first. It lists the conventions plugins must follow and the current limitations.
 ```blood
 priv fn hello(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     let name = request.param("name") ?? "world"
-    reply.header("content-type", "text/plain; charset=utf-8")
     reply.send_text("hello $name")
 }
 

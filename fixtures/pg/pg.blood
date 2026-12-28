@@ -41,9 +41,7 @@ pub fn recent_key() -> blood_fastify.DecoratorKey<Recent> { blood_fastify.decora
 // docs:start plugin
 @derive(Copy)
 pub struct Options { pub keep_recent: bool }
-impl blood_fastify.PluginOptions for Options {
-    fn prefix(o: Options) -> str { "/pg" }
-}
+impl blood_fastify.PluginOptions for Options {}
 
 pub fn plugin(mut app: blood_fastify.Fastify, options: Options) -> Result<(), blood_fastify.FastifyError> {
     app.decorate(stats_key(), Stats { queries: 0 })?

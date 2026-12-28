@@ -23,6 +23,11 @@ priv const STOP_POLL_MS: u64 = 50
 /// Serve until `stop` is true, or until a worker fails, which sets `stop`.
 /// Returns the first error after every worker has finished.
 pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count = if options.workers == 0 { std.tasks.Tasks.width() } else { options.workers }
+    // Each worker holds a thread until `stop`. Leave some for the caller.
+    if count + 2 > std.tasks.Tasks.carrier_limit() {
+        return .Err(fastify_error(500, "FST_ERR_LISTEN", "$count workers need more threads than the ${std.tasks.Tasks.carrier_limit()} available"))
+    }
     let primary = fastify()
     let started = start_primary(mut primary)
     if started is .Err(error) {
@@ -31,22 +36,31 @@ pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(),
         return .Err(error)
     }
     let view = shared_view(primary.decorations)
-    let count = if options.workers == 0 { std.tasks.Tasks.width() } else { options.workers }
-    let ids: Vec<u64> = []
-    for id in 0..count { ids.push(id) }
-    let results = std.tasks.par_map(ids) { _ => run_worker(options, count, view, stop) }
-    let first: Option<FastifyError> = .None
-    for result in results {
-        if first.is_none() && result is .Err(error) {
-            first = .Some(error.clone())
-        }
-    }
+    let first = run_workers(options, count, view, stop)
     // Shared values go last, once no worker can be using them.
     let closed = Fastify.close(move primary)
     match move first {
         .Some(error) => .Err(error)
         .None => closed
     }
+}
+
+/// Run every worker to its end and return the first error.
+priv fn run_workers(options: ListenOptions, count: u64, view: SharedView, stop: std.sync.Atomic<bool>) -> Option<FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let first: Option<FastifyError> = .None
+    scope {
+        // Not `par_map`: it runs at most `width` items at once, and workers do not end.
+        let workers = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
+        for _ in 0..count {
+            workers.push_linear(fork { run_worker(options, count, view, stop) })
+        }
+        workers.drain_with { move worker =>
+            if std.tasks.Task.join_ok(move worker) is .Err(error) {
+                if first.is_none() { first = .Some(error) }
+            }
+        }
+    }
+    first
 }
 
 priv fn start_primary(mut primary: Fastify) -> Result<(), FastifyError> needs { Application, Handlers } {

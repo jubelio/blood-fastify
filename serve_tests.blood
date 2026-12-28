@@ -137,3 +137,45 @@ test "a port already in use is reported" {
         }
     }
 }
+
+priv layer MeetingApp: Application needs { std.sys.Stdio } {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> {
+        if !app.decorations.primary { std.sys.Stdio.eprintln("built") }
+        .Ok(())
+    }
+}
+
+test "every requested worker runs, even beyond the CPU count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, Handlers.Empty, MeetingApp } {
+            let wanted = std.tasks.Tasks.width() + 5
+            let stop = std.sync.Atomic.new(false)
+            let options = ListenOptions { port: 18477u16, workers: wanted, drain_ms: 100 }
+            scope {
+                let server = fork { listen(options, stop).is_ok() }
+                let built: u64 = 0
+                for _ in 0..200 {
+                    built = built_count()
+                    if built >= wanted { break }
+                    std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
+                }
+                stop.store(true, .Release)
+                let served = std.tasks.Task.join_ok(move server)
+                assert served
+                assert built == wanted
+                assert built_count() == wanted
+            }
+        }
+    }
+}
+
+priv fn built_count() -> u64 needs { std.sys.Stdio.CaptureControl } {
+    (std.sys.Stdio.Capture.stderr_text() ?? "").lines().len()
+}
+
+test "too many workers is a startup error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Handlers.Empty, MeetingApp } {
+        let stop = std.sync.Atomic.new(false)
+        assert code_of(listen(ListenOptions { port: 18478u16, workers: 100000 }, stop)) == "FST_ERR_LISTEN"
+    }
+}

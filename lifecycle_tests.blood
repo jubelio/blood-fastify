@@ -86,7 +86,8 @@ priv fn run_case(hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<E
     decorations_release(move d)
     assert reply.is_sent()
     let body = std.bytes.to_str(reply.body) ?? "not text"
-    let headers = reply.headers.len()
+    // Not counting the content type that `send_text` adds.
+    let headers = reply.headers.len() - reply.headers.filter { h => h.name == "content-type" }.len()
     "${reply.status} $body h$headers | ${steps.ok().unwrap_or("no trace")}"
 }
 

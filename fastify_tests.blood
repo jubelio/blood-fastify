@@ -18,7 +18,9 @@ priv fn error_with_hooks(e: FastifyError, mut q: Request, mut r: Reply) -> Resul
 }
 priv fn order(app: Fastify, path: str) -> str needs { Handlers } {
     let values: Vec<str> = []
-    for header in app.inject(InjectOptions.new("GET", path)).headers { values.push(header.value.clone()) }
+    for header in app.inject(InjectOptions.new("GET", path)).headers {
+        if header.name == "x-order" { values.push(header.value.clone()) }
+    }
     std.text.join(values, ",")
 }
 priv fn child_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {

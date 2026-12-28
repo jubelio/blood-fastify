@@ -24,7 +24,6 @@ registers the routes.
 ```blood
 priv fn hello(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     let name = request.param("name") ?? "world"
-    reply.header("content-type", "text/plain; charset=utf-8")
     reply.send_text("hello $name")
 }
 
@@ -143,7 +142,9 @@ app.setNotFoundHandler(.Fn(missing))
 
 `{name}` matches one whole path segment. A static segment beats a parameter, in
 either order of registration. Matching is case-sensitive and a trailing slash
-matters. Registering the same method and path twice is an error.
+matters. Registering the same method and path twice is an error, even with
+different parameter names. Every path starts with `/`; inside a plugin, an empty
+path means the prefix itself.
 
 A not-found handler covers its scope's prefix, on whole segments: `/api` covers
 `/api/x`, not `/apiary`. The longest prefix wins.
@@ -162,11 +163,21 @@ A not-found handler covers its scope's prefix, on whole segments: `/api` covers
 | Reply | |
 |---|---|
 | `code(status)`, `header(name, value)` | set the status, add a header |
-| `send_text(text)`, `send_bytes(bytes)` | finish the reply |
+| `send_text(text)` | finish the reply, as `text/plain; charset=utf-8` unless a `content-type` is set |
+| `send_bytes(bytes)` | finish the reply; without a `content-type`, clients get `application/octet-stream` |
 | `is_sent()`, `lateError()` | inspect it |
 
 A handler that returns `.Ok(())` without sending answers with the reply as it
 stands. That is how to send an empty 204.
+
+Set the status and headers **before** sending: `code` and `header` do nothing
+afterwards. Use these methods and not the reply's fields, which have no such guard.
+
+The status must be 200 to 599. The HTTP layer sets `content-length`, `connection`,
+`transfer-encoding`, `trailer`, and `upgrade` itself, so a handler cannot. A reply
+that breaks these rules, or has a malformed header, becomes an
+`FST_ERR_REP_INVALID` error and goes to your error handler. Take care when copying
+headers from another response.
 
 ### Decorations
 
@@ -258,8 +269,8 @@ priv fn shop(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.Fastify
 
 1. A hook before the handler can send. The remaining stages and the handler are
    skipped, but **`OnSend` still runs**.
-2. **The first send wins.** A second send returns `FST_ERR_REP_ALREADY_SENT` and
-   changes nothing. An error after a send keeps the sent response and is
+2. **The first send wins**, including its status and headers. A second send returns
+   `FST_ERR_REP_ALREADY_SENT` and changes nothing. An error after a send keeps the sent response and is
    available to `OnResponse` as `reply.lateError()`.
 3. An `Err` before a send goes to the `OnError` observers, then to the error
    handlers, innermost scope first. A handler that returns `Err` passes that
@@ -407,9 +418,7 @@ pub fn recent_key() -> blood_fastify.DecoratorKey<Recent> { blood_fastify.decora
 ```blood
 @derive(Copy)
 pub struct Options { pub keep_recent: bool }
-impl blood_fastify.PluginOptions for Options {
-    fn prefix(o: Options) -> str { "/pg" }
-}
+impl blood_fastify.PluginOptions for Options {}
 
 pub fn plugin(mut app: blood_fastify.Fastify, options: Options) -> Result<(), blood_fastify.FastifyError> {
     app.decorate(stats_key(), Stats { queries: 0 })?
@@ -545,7 +554,8 @@ registering: `app.registerInline({ a, o => pg.plugin(mut a, o) }, options)`.
 1. Build the **primary** app with `Application.build`, which runs every
    `decorateShared` and `decorateLocked` initializer. Then check `ready`. An error
    here is returned before any port is opened.
-2. Start the workers, one per CPU by default. Each builds **its own app** from the
+2. Start the workers, one per CPU by default. Asking for more than the CPU count
+   works, up to about 250; beyond the thread limit `listen` returns an error. Each builds **its own app** from the
    same `build`, reusing the primary's shared values, and serves connections.
 3. Run until `stop` is true. If a worker fails, the others stop too and `listen`
    returns the first error.
@@ -601,9 +611,7 @@ The correct form runs the initializer once:
 ```blood
 @derive(Copy)
 pub struct Options { pub keep_recent: bool }
-impl blood_fastify.PluginOptions for Options {
-    fn prefix(o: Options) -> str { "/pg" }
-}
+impl blood_fastify.PluginOptions for Options {}
 
 pub fn plugin(mut app: blood_fastify.Fastify, options: Options) -> Result<(), blood_fastify.FastifyError> {
     app.decorate(stats_key(), Stats { queries: 0 })?
@@ -744,6 +752,17 @@ priv fn report_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastif
 | Live decorations share a limit of 65,535 boxes per process, including per-request ones. | Avoid many small request decorations; use one struct. |
 | Connections are spread by the operating system, not by load. | Do not assume equal traffic per worker. |
 
+These come from the HTTP layer. Requests refused there never reach your hooks, so
+access logs written in `OnResponse` do not show them:
+
+| Limitation | What to do |
+|---|---|
+| `HEAD` is not answered by the `GET` route. | Register `app.head` too, for example for health checks. |
+| A request body over 1 MiB gets 413. This cannot be changed yet. | Upload large files elsewhere. |
+| A path containing `%2F` gets 400. | Put such values in the query string. |
+| A target or header that is not UTF-8 gets 400. | Encode the value. |
+| An unknown method gets 501, and `OPTIONS *` gets 204. | Use the standard methods. |
+
 A test for the missing-layer case:
 
 <!-- source: fixtures/app/app_tests.blood#ready -->
@@ -787,9 +806,11 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | Code | Likely cause | Fix |
 |---|---|---|
 | `FST_ERR_DUPLICATED_ROUTE` | the method and path are already registered, perhaps by a plugin | remove one, or register the plugin with a prefix |
+| `FST_ERR_ROUTE_PATH` | the path does not start with `/` | add the slash |
 | `FST_ERR_NOT_FOUND_HANDLER_PRESENT` | second not-found handler for the same prefix | keep one per prefix |
 | `FST_ERR_HOOK_INVALID` | a close hook in `RouteOptions.hooks` | use `app.addHook` |
 | `FST_ERR_REP_ALREADY_SENT` | the reply was sent twice | return after sending |
+| `FST_ERR_REP_INVALID` | a status outside 200 to 599, or a header that cannot be sent | see [Request and reply](#request-and-reply) |
 | `FST_ERR_DEC_INVALID_NAME` | the key name is not `package/name` | add your package prefix |
 | `FST_ERR_DEC_ALREADY_PRESENT` | the name is visible in this scope; shared and locked names must be unique in the whole app | register the plugin once, at the outermost scope that needs it |
 | `FST_ERR_DEC_MISSING` | the plugin was not registered, was registered later, or used `register` | use `registerInline`, before the routes |
@@ -799,7 +820,7 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | `FST_ERR_DEC_BOX` | the process ran out of boxes | use fewer, larger decorations |
 | `FST_ERR_DEC_SHARED_MISMATCH` | a worker registered a shared value that the primary did not | make registration the same every time |
 | `FST_ERR_HANDLER_MISSING` | no provided layer serves a `.Service` ID | provide the plugin's `Handlers` layer |
-| `FST_ERR_LISTEN` | the port is in use or not permitted | read the message; choose another port |
+| `FST_ERR_LISTEN` | the port is in use or not permitted, or there are too many workers | read the message |
 
 ## Differences from Fastify
 
@@ -809,6 +830,7 @@ Framework errors have status 500. Your own codes should use your package's prefi
 | `preSerialization` | skipped for strings and buffers | always runs | bodies are always bytes |
 | `validation` hook | none | exists | there are no schemas |
 | Function decorations | supported | use functions or services | decorations cannot contain functions |
+| `HEAD` for a `GET` route | added automatically | register it | not built yet |
 | `decorateReply` | supported | none | use a request decoration |
 | Instance access | `this` | `request.server` | no captured context |
 | Effects in handlers | anywhere | through `Handlers` layers | Blood effect rules |

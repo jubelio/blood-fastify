@@ -126,9 +126,14 @@ pub fn Fastify.setNotFoundHandler(mut app: Fastify, handler: RequestTarget) -> R
 
 pub fn Fastify.route(mut app: Fastify, options: RouteOptions) -> Result<(), FastifyError> {
     let path = join_path(app.prefix, options.path)
+    // An empty path means the prefix itself.
+    if !path.starts_with("/") || !(options.path.is_empty() || options.path.starts_with("/")) {
+        return .Err(fastify_error(500, "FST_ERR_ROUTE_PATH", "route path '${options.path}' under prefix '${app.prefix}' must start with '/'"))
+    }
+    let segments = path.split("/")
     for route in app.routes {
-        if route.method == options.method && route.path == path {
-            return .Err(fastify_error(500, "FST_ERR_DUPLICATED_ROUTE", "route ${options.method} $path is already registered"))
+        if route.method == options.method && same_pattern(route.segments, segments) {
+            return .Err(fastify_error(500, "FST_ERR_DUPLICATED_ROUTE", "route ${options.method} $path is already registered as ${route.path}"))
         }
     }
     let hooks = app.hooks.clone()
@@ -143,7 +148,7 @@ pub fn Fastify.route(mut app: Fastify, options: RouteOptions) -> Result<(), Fast
     app.routes.push(Route {
         method: options.method.clone(),
         path: path.clone(),
-        segments: path.split("/"),
+        segments: segments,
         handler: options.handler.clone(),
         hooks: hooks,
         error_handlers: app.error_handlers.clone(),

@@ -49,16 +49,28 @@ pub fn Reply.new() -> Reply {
     Reply { status: 200, headers: [], body: [], sent: false, late_error: .None }
 }
 
+/// Set the status. Does nothing once the reply is sent.
 pub fn Reply.code(mut reply: Reply, status: u16) {
+    if reply.sent {
+        return
+    }
     reply.status = status
 }
 
-/// Add a header. Repeated names are kept in order.
+/// Add a header. Repeated names are kept in order. Does nothing once the reply is sent.
 pub fn Reply.header(mut reply: Reply, name: str, value: str) {
+    if reply.sent {
+        return
+    }
     reply.headers.push(Header { name: name.clone(), value: value.clone() })
 }
 
+/// Send text, as `text/plain; charset=utf-8` unless a content type is already set.
 pub fn Reply.send_text(mut reply: Reply, text: str) -> Result<(), FastifyError> {
+    let typed = reply.headers.any { h => h.name.eq_ignore_ascii_case("content-type") }
+    if !typed {
+        reply.header("content-type", "text/plain; charset=utf-8")
+    }
     reply.send_bytes(std.bytes.of_str(text))
 }
 

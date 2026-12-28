@@ -133,7 +133,9 @@ pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError
 |---|---|
 | `FST_ERR_DUPLICATED_ROUTE` | method and path already registered |
 | `FST_ERR_NOT_FOUND_HANDLER_PRESENT` | second not-found handler for a prefix |
+| `FST_ERR_ROUTE_PATH` | route path does not start with `/` |
 | `FST_ERR_REP_ALREADY_SENT` | second send |
+| `FST_ERR_REP_INVALID` | status outside 200-599, or a header HTTP cannot carry |
 | `FST_ERR_DEC_INVALID_NAME` | key name lacks a `package/` prefix |
 | `FST_ERR_DEC_ALREADY_PRESENT` | name already visible in this scope |
 | `FST_ERR_DEC_MISSING` | no decoration with this name |
@@ -311,7 +313,8 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
 1. A pre-handler hook that sends skips the remaining pre-handler stages, the
    handler, and `preSerialization`. **`onSend` still runs.**
 2. A handler returning `.Ok(())` without sending sends the reply as it stands.
-3. **The first send wins.** A later send returns `FST_ERR_REP_ALREADY_SENT` and
+3. **The first send wins**, including status and headers: `code` and `header` do
+   nothing afterwards. A later send returns `FST_ERR_REP_ALREADY_SENT` and
    changes nothing. Any `Err` returned after a send, including that one, keeps
    the sent response, skips the error path, and is recorded in
    `reply.lateError()` for `onResponse`.
@@ -359,7 +362,9 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
 
 1. Build the **primary** app with `Application.build`. This runs every shared
    `init`. Check it with `ready`. Any error stops startup before binding.
-2. Start `workers` tasks (`0` means `Tasks.width()`). Each builds its own app
+2. Start `workers` tasks (`0` means `Tasks.width()`), one fork each: `par_map`
+   would run only `width` of them. More than `Tasks.carrier_limit()` allows is an
+   error before building. Each builds its own app
    from the same `build`, opens a listener (`SO_REUSEPORT` when there are several
    workers, exclusive when there is one), and calls `http.serve_on`.
 3. Run until `stop` is true. If a worker fails to build, bind, or serve, set
@@ -381,8 +386,15 @@ with `FST_ERR_DEC_SHARED_MISMATCH`.
 the app (`app: view Fastify`) and needs `Handlers`. It preserves raw bodies and
 carries headers both ways, which the current adapter drops. `request.headers`
 is parsed from the `head.headers` span of the `http.Request` receive buffer, in
-order and with repeats kept. Response headers that `http.HeaderBuf` rejects produce a
-500. Unknown methods use the not-found lifecycle.
+order and with repeats kept. `send_text` adds a `text/plain; charset=utf-8` content
+type when none is set.
+
+A reply that HTTP cannot carry (a status outside 200-599, or a header that
+`http.HeaderBuf` rejects) is an `FST_ERR_REP_INVALID` error found in the lifecycle,
+so `inject` and hooks see what the client gets. It enters step 4 even if the reply
+was sent. `pkg/http` answers unknown methods with 501 before the app sees them, and
+`dispatch_loopback` does the same. Known methods without a route use the not-found
+lifecycle.
 
 ## Differences from Fastify
 

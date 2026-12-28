@@ -7,7 +7,7 @@ priv layer HttpApp(app: view Fastify): http.App needs { Handlers } {
 
     fn handle(mut req: http.Request) -> http.Response {
         let .Some(options) = read_request(req) else {
-            return http.Response.bytes(400, std.bytes.of_str("request target or header is not UTF-8"))
+            return write_response(plain_reply(400, "request target or header is not UTF-8"))
         }
         write_response(app.inject(options))
     }
@@ -40,6 +40,7 @@ priv fn write_response(reply: Reply) -> http.Response {
     let headers = http.HeaderBuf.new()
     for header in reply.headers {
         if !headers.push(header.name, header.value) {
+            // `run_lifecycle` has already refused such headers.
             return http.Response.bytes(500, std.bytes.of_str("invalid response header"))
         }
     }
@@ -50,8 +51,8 @@ priv fn write_response(reply: Reply) -> http.Response {
 pub fn dispatch_loopback(app: Fastify, options: InjectOptions) -> Reply needs { Handlers } {
     let method = match http.derive.method_named(options.method) {
         .Some(known) => known
-        // pkg/http cannot carry an unknown method.
-        .None => { return app.inject(options) }
+        // The server refuses these before the app sees them.
+        .None => { return plain_reply(501, "unknown method ${options.method}") }
     }
     let outgoing = http.ClientRequest.new(method, "http://local${options.path}").with_bytes_body(options.body.clone())
     try {
@@ -81,7 +82,6 @@ pub fn dispatch_loopback(app: Fastify, options: InjectOptions) -> Reply needs { 
 priv fn plain_reply(status: u16, text: str) -> Reply {
     let reply = Reply.new()
     reply.status = status
-    reply.body = std.bytes.of_str(text)
-    reply.sent = true
+    let _ = reply.send_text(text)
     reply
 }

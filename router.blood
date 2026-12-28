@@ -50,6 +50,20 @@ priv fn pattern_precedes(candidate_segments: Vec<str>, current_segments: Vec<str
     std.text.cmp(std.text.join(candidate_segments, "/"), std.text.join(current_segments, "/")) == .Less
 }
 
+/// Whether two patterns match the same paths, whatever their parameters are called.
+priv fn same_pattern(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let both_parameters = parameter_name(a[i]).is_some() && parameter_name(b[i]).is_some()
+        if !both_parameters && a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
 /// Whether every segment of `prefix` matches the start of the path. `/api`
 /// covers `/api` and `/api/x`, not `/apiary`.
 priv fn prefix_covers(prefix: str, path_segments: Vec<str>) -> bool {

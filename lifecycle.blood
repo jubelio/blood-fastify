@@ -34,7 +34,11 @@ priv fn run_lifecycle(hooks: Vec<Hook>, handler: RequestTarget, error_handlers: 
     let serialize = true
     let send = true
     match produce(hooks, handler, mut request, mut reply) {
-        .Ok(from_handler) => { serialize = from_handler }
+        .Ok(from_handler) => {
+            failure = unsendable(reply)
+            // An error reply is serialized like any other.
+            serialize = from_handler || failure.is_some()
+        }
         .Err(error) => { failure = .Some(error) }
     }
     while true {
@@ -120,6 +124,10 @@ priv fn answer_error(hooks: Vec<Hook>, error_handlers: Vec<ErrorTarget>, error: 
         let result = call_error(error_handlers[error_handlers.len() - 1 - i], current, mut request, mut reply)
         match settle(result, mut reply) {
             .Ok(_) => {
+                if unsendable(reply) is .Some(problem) {
+                    current = problem
+                    continue
+                }
                 reply.sent = true
                 return reply
             }
@@ -127,10 +135,26 @@ priv fn answer_error(hooks: Vec<Hook>, error_handlers: Vec<ErrorTarget>, error: 
         }
     }
     let reply = Reply.new()
-    reply.status = current.status
-    reply.body = std.bytes.of_str(current.message)
-    reply.sent = true
+    reply.status = if final_status(current.status) { current.status } else { 500 }
+    let _ = reply.send_text(current.message)
     reply
+}
+
+priv fn final_status(status: u16) -> bool { status >= 200 && status <= 599 }
+
+/// Why HTTP could not carry this reply, if so. Checked here, not in the adapter, so
+/// that hooks and `inject` see what the client gets.
+priv fn unsendable(reply: Reply) -> Option<FastifyError> {
+    if !final_status(reply.status) {
+        return .Some(fastify_error(500, "FST_ERR_REP_INVALID", "${reply.status} is not a final HTTP status"))
+    }
+    let headers = http.HeaderBuf.new()
+    for header in reply.headers {
+        if !headers.push(header.name, header.value) {
+            return .Some(fastify_error(500, "FST_ERR_REP_INVALID", "the reply cannot carry header '${header.name}'"))
+        }
+    }
+    .None
 }
 
 priv fn apply_payload_hooks(hooks: Vec<Hook>, stage: Stage, request: Request, mut reply: Reply) -> Result<(), FastifyError> needs { Handlers } {

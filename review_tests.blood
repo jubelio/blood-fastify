@@ -1,0 +1,112 @@
+namespace blood_fastify
+
+// Regressions found by the review of the object-model branch.
+
+priv fn answers_twice(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.send_text("first")?
+    r.code(500)
+    r.header("x-late", "1")
+    r.send_text("second")
+}
+priv fn sets_length(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.header("content-length", "3")
+    r.send_text("abc")
+}
+priv fn sends_status(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.code((std.num.parse_u64(q.param("code") ?? "0") ?? 0).to_u16())
+    r.send_text("body")
+}
+priv fn sends_page(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.header("Content-Type", "text/html")
+    r.send_text("<p>")
+}
+priv fn bad_error_handler(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.header("connection", "close")
+    r.send_text("bad ${e.code}")
+}
+priv fn types_of(reply: Reply) -> str {
+    let found: Vec<str> = []
+    for h in reply.headers {
+        if h.name.eq_ignore_ascii_case("content-type") { found.push(h.value.clone()) }
+    }
+    std.text.join(found, "|")
+}
+
+test "status and headers are fixed by the first send" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/", .Fn(answers_twice)).is_ok()
+        let reply = app.inject(InjectOptions.new("GET", "/"))
+        assert reply.status == 200
+        assert reply.body == std.bytes.of_str("first")
+        assert x_headers(reply) == ""
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "text replies have a text content type unless one is set" {
+    provide { Handlers.Empty } {
+        let app = transport_app()
+        assert app.get("/page", .Fn(sends_page)).is_ok()
+        assert app.get("/fails", .Fn(fails)).is_ok()
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/query"))) == "text/plain; charset=utf-8"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/none"))) == "text/plain; charset=utf-8"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/fails"))) == "text/plain; charset=utf-8"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/page"))) == "text/html"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("POST", "/echo"))) == "application/octet-stream"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a reply that cannot be sent is an error everyone sees" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/length", .Fn(sets_length)).is_ok()
+        assert app.get("/status/{code}", .Fn(sends_status)).is_ok()
+        assert body_of(app, "GET", "/length") == "500 the reply cannot carry header 'content-length'"
+        for code in ["0", "100", "101", "199", "600", "65535"] {
+            assert body_of(app, "GET", "/status/$code") == "500 $code is not a final HTTP status"
+        }
+        assert body_of(app, "GET", "/status/599") == "599 body"
+        // An error handler with the same fault falls through to the default.
+        app.setErrorHandler(.Fn(bad_error_handler))
+        assert app.get("/again", .Fn(sets_length)).is_ok()
+        assert body_of(app, "GET", "/again") == "500 the reply cannot carry header 'connection'"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "routes that differ only in parameter names are duplicates" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/u/{id}", .Fn(echo)).is_ok()
+        assert code_of(app.get("/u/{a}", .Fn(me))) == "FST_ERR_DUPLICATED_ROUTE"
+        assert app.get("/u/{id}/x", .Fn(me)).is_ok()
+        assert body_of(app, "GET", "/u/7") == "200 GET 7"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+priv fn rooted_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.get("", .Fn(me))
+}
+
+test "a route path starts with a slash" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert code_of(app.get("users", .Fn(me))) == "FST_ERR_ROUTE_PATH"
+        assert code_of(app.get("", .Fn(me))) == "FST_ERR_ROUTE_PATH"
+        // An empty path is the prefix itself.
+        assert app.register(rooted_plugin, Prefix { version: 1 }).is_ok()
+        assert body_of(app, "GET", "/v1") == "200 me"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "an unknown method is refused by the adapter as it is by the server" {
+    provide { Handlers.Empty } {
+        let app = transport_app()
+        assert dispatch_loopback(app, InjectOptions.new("BREW", "/echo")).status == 501
+        assert Fastify.close(move app).is_ok()
+    }
+}
