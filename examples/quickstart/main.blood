@@ -1,4 +1,4 @@
-namespace examples
+namespace quickstart
 
 // docs:start quickstart
 priv fn hello(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {

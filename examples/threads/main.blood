@@ -1,15 +1,15 @@
-namespace examples
+namespace threads
 
 // docs:start kinds
 @derive(Copy)
 priv struct Seen { pub requests: u64 }
-priv fn seen_key() -> blood_fastify.DecoratorKey<Seen> { blood_fastify.decorator_key("examples/seen") }
+priv fn seen_key() -> blood_fastify.DecoratorKey<Seen> { blood_fastify.decorator_key("threads/seen") }
 
 priv struct Total { pub requests: std.sync.Atomic<u64> }
-priv fn total_key() -> blood_fastify.DecoratorKey<Total> { blood_fastify.decorator_key("examples/total") }
+priv fn total_key() -> blood_fastify.DecoratorKey<Total> { blood_fastify.decorator_key("threads/total") }
 
 priv struct Visitors { pub names: Vec<str> }
-priv fn visitors_key() -> blood_fastify.DecoratorKey<Visitors> { blood_fastify.decorator_key("examples/visitors") }
+priv fn visitors_key() -> blood_fastify.DecoratorKey<Visitors> { blood_fastify.decorator_key("threads/visitors") }
 
 priv fn visit(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     // This worker only.
@@ -29,6 +29,29 @@ priv fn count_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify
     app.get("/visit/{name}", .Fn(visit))
 }
 // docs:end kinds
+
+pub layer Visits: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+        count_visits(mut app)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, Visits } {
+        match blood_fastify.serve(blood_fastify.ListenOptions { port: 3000u16 }) {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("${error.code}: ${error.message}")
+                1
+            }
+        }
+    }
+}
+
+priv fn text_of(app: blood_fastify.Fastify, method: str, path: str) -> str needs { blood_fastify.Handlers } {
+    let reply = app.inject(blood_fastify.InjectOptions.new(method, path))
+    "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+}
 
 test "each kind of decoration is read with its own accessor" {
     provide { blood_fastify.Handlers.Empty } {

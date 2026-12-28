@@ -1,4 +1,4 @@
-namespace examples
+namespace services
 
 // docs:start services
 /// Anything a handler does outside its own memory goes through a service.
@@ -13,9 +13,9 @@ pub layer Mailer.Fake: Mailer {
 }
 
 pub layer MailHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, Mailer } {
-    fn has(id: str) -> bool { id == "examples/invite" || blood_fastify.Handlers.has(id) }
+    fn has(id: str) -> bool { id == "services/invite" || blood_fastify.Handlers.has(id) }
     fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
-        if id == "examples/invite" {
+        if id == "services/invite" {
             Mailer.send(request.param("to") ?? "")?
             return reply.send_text("invited")
         }
@@ -25,10 +25,34 @@ pub layer MailHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, M
 }
 // docs:end services
 
+pub layer Invites: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+        app.post("/invite/{to}", .Service("services/invite"))
+    }
+}
+
+// `Mailer.Fake` sends nothing. A real app provides a layer that sends mail here.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, Mailer.Fake, MailHandlers, Invites } {
+        match blood_fastify.serve(blood_fastify.ListenOptions { port: 3000u16 }) {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("${error.code}: ${error.message}")
+                1
+            }
+        }
+    }
+}
+
+priv fn text_of(app: blood_fastify.Fastify, method: str, path: str) -> str needs { blood_fastify.Handlers } {
+    let reply = app.inject(blood_fastify.InjectOptions.new(method, path))
+    "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+}
+
 test "a service handler runs against a fake" {
     provide { blood_fastify.Handlers.Empty, Mailer.Fake, MailHandlers } {
         let app = blood_fastify.fastify()
-        assert app.post("/invite/{to}", .Service("examples/invite")).is_ok()
+        assert app.post("/invite/{to}", .Service("services/invite")).is_ok()
         assert app.ready().is_ok()
         assert text_of(app, "POST", "/invite/ada@example.com") == "200 invited"
         assert text_of(app, "POST", "/invite/ada") == "422 {\"statusCode\":422,\"code\":\"MAIL_ADDRESS\",\"error\":\"Unprocessable Content\",\"message\":\"bad address ada\"}"

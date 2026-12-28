@@ -20,7 +20,7 @@ tested file, except signature lists and examples marked wrong.
 A handler reads the request and fills in the reply. An `Application` layer
 registers the routes.
 
-<!-- source: examples/quickstart.blood#quickstart -->
+<!-- source: examples/quickstart/main.blood#quickstart -->
 ```blood
 priv fn hello(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     let name = request.param("name") ?? "world"
@@ -38,7 +38,7 @@ pub layer Hello: blood_fastify.Application {
 
 `inject` runs a request in memory, so most tests need no server:
 
-<!-- source: examples/quickstart.blood#inject -->
+<!-- source: examples/quickstart/main.blood#inject -->
 ```blood
 test "hello answers by name" {
     provide { blood_fastify.Handlers.Empty, Hello } {
@@ -55,7 +55,7 @@ test "hello answers by name" {
 `serve` runs the same application on several threads until Ctrl-C or SIGTERM, then
 finishes open connections and closes:
 
-<!-- source: examples/quickstart.blood#main -->
+<!-- source: examples/quickstart/main.blood#main -->
 ```blood
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, Hello } {
@@ -108,7 +108,7 @@ than `x?` while an app is open.
 - `inject` calls the router directly. `dispatch_loopback` also goes through the
   HTTP adapter that `listen` uses, still in memory:
 
-<!-- source: examples/transport.blood#loopback -->
+<!-- source: examples/routing/main.blood#loopback -->
 ```blood
 let options = blood_fastify.InjectOptions.new("POST", "/echo")
 options.body = [0u8, 255u8, 128u8]
@@ -119,7 +119,7 @@ assert reply.body == [0u8, 255u8, 128u8]
 
 ### Routes
 
-<!-- source: examples/routing.blood#routes -->
+<!-- source: examples/routing/main.blood#routes -->
 ```blood
 app.get("/users/{id}", .Fn(show_user))?
 app.get("/users/me", .Fn(show_me))?
@@ -172,7 +172,7 @@ headers from another response.
 
 ### JSON
 
-<!-- source: examples/json.blood#json -->
+<!-- source: examples/json/main.blood#json -->
 ```blood
 @derive(std.Json)
 pub struct NewUser { pub name: str, pub age: u8 = 18 }
@@ -190,7 +190,7 @@ priv fn create_user(mut request: blood_fastify.Request, mut reply: blood_fastify
 
 In a test, `payload` sends JSON and `Reply.json` reads it:
 
-<!-- source: examples/json.blood#json-inject -->
+<!-- source: examples/json/main.blood#json-inject -->
 ```blood
 let options = blood_fastify.InjectOptions.new("POST", "/users")
 options.payload(NewUser { name: "ada", age: 36 })
@@ -224,17 +224,17 @@ plain text.
 
 ### Decorations
 
-<!-- source: examples/threads.blood#kinds -->
+<!-- source: examples/threads/main.blood#kinds -->
 ```blood
 @derive(Copy)
 priv struct Seen { pub requests: u64 }
-priv fn seen_key() -> blood_fastify.DecoratorKey<Seen> { blood_fastify.decorator_key("examples/seen") }
+priv fn seen_key() -> blood_fastify.DecoratorKey<Seen> { blood_fastify.decorator_key("threads/seen") }
 
 priv struct Total { pub requests: std.sync.Atomic<u64> }
-priv fn total_key() -> blood_fastify.DecoratorKey<Total> { blood_fastify.decorator_key("examples/total") }
+priv fn total_key() -> blood_fastify.DecoratorKey<Total> { blood_fastify.decorator_key("threads/total") }
 
 priv struct Visitors { pub names: Vec<str> }
-priv fn visitors_key() -> blood_fastify.DecoratorKey<Visitors> { blood_fastify.decorator_key("examples/visitors") }
+priv fn visitors_key() -> blood_fastify.DecoratorKey<Visitors> { blood_fastify.decorator_key("threads/visitors") }
 
 priv fn visit(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     // This worker only.
@@ -278,7 +278,7 @@ onRequest -> preParsing -> (body is parsed) -> preValidation -> validation
           -> preHandler -> handler -> preSerialization -> onSend -> onResponse
 ```
 
-<!-- source: examples/lifecycle.blood#hooks -->
+<!-- source: examples/lifecycle/main.blood#hooks -->
 ```blood
 priv fn require_token(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     if request.header("authorization").is_some() {
@@ -347,11 +347,11 @@ error handler if messages may contain internal details.
 | Hooks, decorations, error handlers | private to the plugin | also apply to the caller |
 | `prefix` from the options | applied | ignored |
 
-<!-- source: examples/plugins.blood#scoping -->
+<!-- source: examples/plugins/main.blood#scoping -->
 ```blood
 @derive(Copy)
 priv struct Limits { pub max_items: u64 }
-priv fn limits_key() -> blood_fastify.DecoratorKey<Limits> { blood_fastify.decorator_key("examples/limits") }
+priv fn limits_key() -> blood_fastify.DecoratorKey<Limits> { blood_fastify.decorator_key("plugins/limits") }
 
 @derive(Copy)
 priv struct ShopOptions { pub max_items: u64 }
@@ -374,7 +374,7 @@ priv fn shop_plugin(mut app: blood_fastify.Fastify, options: ShopOptions) -> Res
 }
 ```
 
-<!-- source: examples/plugins.blood#register -->
+<!-- source: examples/plugins/main.blood#register -->
 ```blood
 // Private: the decoration disappears with the plugin's scope.
 assert app.register(limits_plugin, options).is_ok()
@@ -407,19 +407,22 @@ A plugin package can export four things:
 This section builds `pg`, a stand-in for a database plugin. Its full source is in
 [`fixtures/pg`](fixtures/pg).
 
-**1. The manifest.** Replace the path with your source for `blood-fastify`:
+**1. The manifest.** Replace the path with your source for `blood_fastify`:
 
 ```text
 Package {
     name: "fixture-pg"
     deps: [
-        Dep { name: "blood-fastify", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "blood_fastify", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }
 ```
 
-For a downloaded `blood-fastify`, the application also needs `grants` for the
-HTTP packages below it. `blood pkg add` prints the lines to use.
+For a downloaded `blood_fastify`, the application also needs `grants` for the
+HTTP packages below it: see [Install](README.md#install).
+
+If others will download your plugin, don't put a hyphen in its name. Blood only
+fetches packages named in lower-case words, such as `pg` or `my_plugin`.
 
 **2. A service for the I/O.** Handlers in any package can use `pg.Db`, and tests
 can swap in the fake:
@@ -726,7 +729,7 @@ pub fn recent_key() -> blood_fastify.DecoratorKey<Recent> { blood_fastify.decora
 `from {}`. Workers cannot reach a service that is not shareable. Ship a live and a
 fake layer.
 
-<!-- source: examples/services.blood#services -->
+<!-- source: examples/services/main.blood#services -->
 ```blood
 /// Anything a handler does outside its own memory goes through a service.
 pub shareable service Mailer {
@@ -740,9 +743,9 @@ pub layer Mailer.Fake: Mailer {
 }
 
 pub layer MailHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, Mailer } {
-    fn has(id: str) -> bool { id == "examples/invite" || blood_fastify.Handlers.has(id) }
+    fn has(id: str) -> bool { id == "services/invite" || blood_fastify.Handlers.has(id) }
     fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
-        if id == "examples/invite" {
+        if id == "services/invite" {
             Mailer.send(request.param("to") ?? "")?
             return reply.send_text("invited")
         }
@@ -777,21 +780,21 @@ routes. Exports stats_key() (per worker), totals_key() (shared), and recent_key(
 **11. Release per-worker resources in `OnClose` and shared ones in
 `OnSharedClose`.**
 
-<!-- source: examples/shutdown.blood#shutdown -->
+<!-- source: examples/shutdown/main.blood#shutdown -->
 ```blood
 /// Reports the totals. `OnClose` runs on every worker with that worker's values;
 /// `OnSharedClose` runs once, after every worker has finished.
 priv layer ReportHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, std.sys.Stdio } {
     fn has(id: str) -> bool {
-        id == "examples/worker-done" || id == "examples/all-done" || blood_fastify.Handlers.has(id)
+        id == "shutdown/worker-done" || id == "shutdown/all-done" || blood_fastify.Handlers.has(id)
     }
     fn close(id: str, server: blood_fastify.Server) -> Result<(), blood_fastify.FastifyError> {
-        if id == "examples/worker-done" {
+        if id == "shutdown/worker-done" {
             let seen = server.require(seen_key())?
             std.sys.Stdio.eprintln("worker served ${seen.requests}")
             return .Ok(())
         }
-        if id == "examples/all-done" {
+        if id == "shutdown/all-done" {
             let total: u64 = server.with_shared(total_key()) { t => t.requests.load(.Relaxed) }?
             std.sys.Stdio.eprintln("all served $total")
             return .Ok(())
@@ -803,8 +806,8 @@ priv layer ReportHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers
 
 priv fn report_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
     count_visits(mut app)?
-    app.addHook(.OnClose(.Service("examples/worker-done")))
-    app.addHook(.OnSharedClose(.Service("examples/all-done")))
+    app.addHook(.OnClose(.Service("shutdown/worker-done")))
+    app.addHook(.OnSharedClose(.Service("shutdown/all-done")))
     .Ok(())
 }
 ```

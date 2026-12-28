@@ -1,0 +1,21 @@
+Package {
+    name: "json"
+    entry: "json.main"
+    deps: [
+        Dep {
+            name: "blood_fastify"
+            // Copying this app out? Replace the `source` line below with this one,
+            // using a full commit SHA from the blood-fastify repository:
+            // source: .Git { url: "https://github.com/jubelio/blood-fastify.git", rev: "COMMIT_SHA" }
+            source: .Path { path: "../.." }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    // Copying this app out? Uncomment the `grants` below, then run `blood pkg lock`:
+    // grants: [
+    //     Grant { via: ["blood_fastify", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    //     Grant { via: ["blood_fastify", "http", "schedule"], caps: [.Clock] }
+    //     Grant { via: ["blood_fastify", "http", "tls"], caps: [.Fs] }
+    //     Grant { via: ["blood_fastify", "http", "tls.io"], caps: [.Fs, .Net] }
+    // ]
+}

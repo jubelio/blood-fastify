@@ -1,4 +1,4 @@
-namespace examples
+namespace json
 
 // docs:start json
 @derive(std.Json)
@@ -14,6 +14,24 @@ priv fn create_user(mut request: blood_fastify.Request, mut reply: blood_fastify
     reply.send(User { id: 1, name: user.name })
 }
 // docs:end json
+
+pub layer Users: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+        app.post("/users", .Fn(create_user))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, Users } {
+        match blood_fastify.serve(blood_fastify.ListenOptions { port: 3000u16 }) {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("${error.code}: ${error.message}")
+                1
+            }
+        }
+    }
+}
 
 test "JSON in, JSON out" {
     provide { blood_fastify.Handlers.Empty } {
