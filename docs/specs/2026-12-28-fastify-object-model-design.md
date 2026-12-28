@@ -89,7 +89,7 @@ Rule of thumb: **data is a decoration, I/O is a service.**
 
 ```blood
 // package pg
-pub shareable service Db { fn query(sql: str) -> str from {}; }
+pub shareable service Db { fn query(sql: str) -> Result<str, blood_fastify.FastifyError> from {}; }
 pub struct Stats { pub queries: u64 }
 pub fn stats_key() -> blood_fastify.DecoratorKey<Stats> {
     blood_fastify.decorator_key("pg/stats")
@@ -98,7 +98,7 @@ pub layer PgHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, Db 
     fn has(id: str) -> bool { id == "pg/health" || blood_fastify.Handlers.has(id) }
     fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply)
         -> Result<(), blood_fastify.FastifyError> {
-        if id == "pg/health" { return reply.send_text(Db.query("select 1")) }
+        if id == "pg/health" { return reply.send_text(Db.query("select 1")?) }
         blood_fastify.Handlers.run(id, mut request, mut reply)
     }
     ..
@@ -132,7 +132,6 @@ pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError
 | Code | Meaning |
 |---|---|
 | `FST_ERR_DUPLICATED_ROUTE` | method and path already registered |
-| `FST_ERR_NOT_FOUND` | default not-found response |
 | `FST_ERR_NOT_FOUND_HANDLER_PRESENT` | second not-found handler for a prefix |
 | `FST_ERR_REP_ALREADY_SENT` | second send |
 | `FST_ERR_DEC_INVALID_NAME` | key name lacks a `package/` prefix |
@@ -158,6 +157,7 @@ pub fn Fastify.decorateShared<T: std.Storable + std.Portable + std.Shareable>(mu
 pub fn Fastify.decorateLocked<T: std.Storable + std.Portable>(mut app: Fastify, key: DecoratorKey<T>, init: () -> T) -> Result<(), FastifyError>
 pub fn Fastify.hasDecorator<T>(app: Fastify, key: DecoratorKey<T>) -> bool
 pub fn Fastify.requireDecorator<T>(app: Fastify, key: DecoratorKey<T>) -> Result<(), FastifyError>
+pub fn Fastify.server(app: Fastify) -> Server
 ```
 
 | Registration | Instances | Read with | Use for |
@@ -193,12 +193,13 @@ pub struct InjectOptions { pub method: str, pub path: str, pub headers: Vec<Head
 pub fn InjectOptions.new(method: str, path: str) -> InjectOptions
 
 pub linear struct Request {
-    pub method: str, pub path: str, pub params: Vec<PathParam>
+    pub method: str, pub path: str, pub query: str, pub params: Vec<PathParam>
     pub headers: Vec<Header>, pub body: Vec<u8>, pub server: Server
     priv locals: Server, priv owned: Vec<OwnedDecorator>
 }
 pub fn Request.decorate<T: std.Storable>(mut request: Request, key: DecoratorKey<T>, move value: T) -> Result<(), FastifyError>
 // Request.has, with, with_mut and require mirror Server.
+// Request.param(name) and Request.header(name) look up one value.
 
 pub struct Reply {
     pub status: u16, pub headers: Vec<Header>, pub body: Vec<u8>
@@ -219,7 +220,14 @@ hook can therefore attach its own `User` type for later hooks and the handler.
 ### Handlers
 
 ```blood
-pub enum Target<F> { Fn(F), Service(str) }
+// Blood has no type aliases, so there is one enum per signature. Each has the
+// cases Fn(fn(...)) and Service(str).
+pub enum RequestTarget    // fn(mut Request, mut Reply) -> Result<(), FastifyError>
+pub enum PayloadTarget    // fn(Request, Vec<u8>) -> Result<Vec<u8>, FastifyError>
+pub enum ErrorTarget      // fn(FastifyError, mut Request, mut Reply) -> Result<(), FastifyError>
+pub enum ErrorObserver    // fn(FastifyError, Request) -> ()
+pub enum ResponseObserver // fn(Request, Reply) -> ()
+pub enum CloseTarget      // fn(Server) -> Result<(), FastifyError>
 
 pub shareable service Handlers {
     fn has(id: str) -> bool;
@@ -243,25 +251,25 @@ If two layers claim an ID, the one closest to the body wins.
 ```blood
 pub struct RouteOptions {
     pub method: str, pub path: str
-    pub handler: Target<fn(mut Request, mut Reply) -> Result<(), FastifyError>>
+    pub handler: RequestTarget
     pub hooks: Vec<Hook>
 }
 pub fn Fastify.route(mut app: Fastify, options: RouteOptions) -> Result<(), FastifyError>
-// get, post, put, patch, delete, head, options: (mut app, path, handler: Target<...>)
+// get, post, put, patch, delete, head, options: (mut app, path, handler: RequestTarget)
 
 pub enum Hook {
-    // request hooks: Target<fn(mut Request, mut Reply) -> Result<(), FastifyError>>
+    // request hooks: RequestTarget
     OnRequest(..) PreParsing(..) PreValidation(..) Validation(..) PreHandler(..)
-    // payload hooks: Target<fn(Request, Vec<u8>) -> Result<Vec<u8>, FastifyError>>
+    // payload hooks: PayloadTarget
     PreSerialization(..) OnSend(..)
-    OnError(Target<fn(FastifyError, Request) -> ()>)
-    OnResponse(Target<fn(Request, Reply) -> ()>)
-    OnClose(Target<fn(Server) -> Result<(), FastifyError>>)        // every app instance
-    OnSharedClose(Target<fn(Server) -> Result<(), FastifyError>>)  // once per process
+    OnError(ErrorObserver)
+    OnResponse(ResponseObserver)
+    OnClose(CloseTarget)        // every app instance
+    OnSharedClose(CloseTarget)  // once per process
 }
 pub fn Fastify.addHook(mut app: Fastify, hook: Hook)
-pub fn Fastify.setErrorHandler(mut app: Fastify, handler: Target<fn(FastifyError, mut Request, mut Reply) -> Result<(), FastifyError>>)
-pub fn Fastify.setNotFoundHandler(mut app: Fastify, handler: Target<fn(mut Request, mut Reply) -> Result<(), FastifyError>>) -> Result<(), FastifyError>
+pub fn Fastify.setErrorHandler(mut app: Fastify, handler: ErrorTarget)
+pub fn Fastify.setNotFoundHandler(mut app: Fastify, handler: RequestTarget) -> Result<(), FastifyError>
 ```
 
 `OnClose` and `OnSharedClose` in `RouteOptions.hooks` are rejected with `FST_ERR_HOOK_INVALID`.
@@ -307,8 +315,9 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
    changes nothing. Any `Err` returned after a send, including that one, keeps
    the sent response, skips the error path, and is recorded in
    `reply.lateError()` for `onResponse`.
-4. An `Err` before any send runs the `onError` observers once with the original
-   error, then the error handlers, innermost scope first.
+4. An `Err` before any send runs the `onError` observers with the original error,
+   then the error handlers, innermost scope first. A later `preSerialization` or
+   `onSend` failure (rule 6) is a new error, so the observers run for it too.
 5. An error handler that succeeds supplies the response. One that returns `Err`
    passes its error to the next outer handler. The built-in default is last and
    sends `error.status` and `error.message`. Each handler starts from a fresh
@@ -339,8 +348,8 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
   the same prefix is rejected, including from a child without a prefix.
   Unmatched requests otherwise use the root scope's hooks and the default 404.
 - `close` runs child-scope hooks before their parent's, and the latest
-  registered first within a scope. It continues past errors, releases
-  decorations last, and returns the first error.
+  registered first within a scope. Each hook sees its scope's final decorations.
+  It continues past errors, releases decorations last, and returns the first error.
 - `ready` checks that a layer serves every `.Service` ID used by routes, hooks,
   and handlers.
 
@@ -351,8 +360,8 @@ onRequest -> preParsing -> preValidation -> validation -> preHandler
 1. Build the **primary** app with `Application.build`. This runs every shared
    `init`. Check it with `ready`. Any error stops startup before binding.
 2. Start `workers` tasks (`0` means `Tasks.width()`). Each builds its own app
-   from the same `build`, opens an `SO_REUSEPORT` listener, and calls
-   `http.serve_on`.
+   from the same `build`, opens a listener (`SO_REUSEPORT` when there are several
+   workers, exclusive when there is one), and calls `http.serve_on`.
 3. Run until `stop` is true. If a worker fails to build, bind, or serve, set
    `stop` so the others drain, and return the first error.
 4. Each worker runs its `OnClose` hooks and closes its app on its own thread.

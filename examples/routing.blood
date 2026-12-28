@@ -1,0 +1,44 @@
+namespace examples
+
+priv fn show_user(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.send_text("user ${request.param("id") ?? "?"} query ${request.query}")
+}
+priv fn show_me(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.send_text("me")
+}
+priv fn echo(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.code(201)
+    reply.send_bytes(request.body)
+}
+priv fn missing(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.code(404)
+    reply.send_text("no ${request.path} here")
+}
+
+priv fn text_of(app: blood_fastify.Fastify, method: str, path: str) -> str needs { blood_fastify.Handlers } {
+    let reply = app.inject(blood_fastify.InjectOptions.new(method, path))
+    "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+}
+
+priv fn routes(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+    // docs:start routes
+    app.get("/users/{id}", .Fn(show_user))?
+    app.get("/users/me", .Fn(show_me))?
+    app.post("/echo", .Fn(echo))?
+    app.setNotFoundHandler(.Fn(missing))
+    // docs:end routes
+}
+
+test "routes match by method, segment, and precedence" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert routes(mut app).is_ok()
+        assert text_of(app, "GET", "/users/7?full=1") == "200 user 7 query full=1"
+        // A static segment beats a parameter, whichever was added first.
+        assert text_of(app, "GET", "/users/me") == "200 me"
+        assert text_of(app, "POST", "/echo") == "201 "
+        assert text_of(app, "GET", "/echo") == "404 no /echo here"
+        assert app.get("/users/me", .Fn(show_me)).is_err()
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

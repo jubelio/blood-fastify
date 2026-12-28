@@ -1,0 +1,50 @@
+namespace examples
+
+// docs:start kinds
+@derive(Copy)
+priv struct Seen { pub requests: u64 }
+priv fn seen_key() -> blood_fastify.DecoratorKey<Seen> { blood_fastify.decorator_key("examples/seen") }
+
+priv struct Total { pub requests: std.sync.Atomic<u64> }
+priv fn total_key() -> blood_fastify.DecoratorKey<Total> { blood_fastify.decorator_key("examples/total") }
+
+priv struct Visitors { pub names: Vec<str> }
+priv fn visitors_key() -> blood_fastify.DecoratorKey<Visitors> { blood_fastify.decorator_key("examples/visitors") }
+
+priv fn visit(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    // This worker only.
+    request.server.with_mut(seen_key()) { seen => seen.requests += 1 }?
+    // Every worker, no lock.
+    request.server.with_shared(total_key()) { total => let _ = total.requests.fetch_add(1u64, .Relaxed) }?
+    // Every worker, one at a time. Keep this short.
+    let name = request.param("name") ?? "?"
+    request.server.with_locked(visitors_key()) { visitors => visitors.names.push(name.clone()) }?
+    reply.send_text("welcome")
+}
+
+priv fn count_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+    app.decorate(seen_key(), Seen { requests: 0 })?
+    app.decorateShared(total_key()) { => Total { requests: std.sync.Atomic.new(0u64) } }?
+    app.decorateLocked(visitors_key()) { => Visitors { names: [] } }?
+    app.get("/visit/{name}", .Fn(visit))
+}
+// docs:end kinds
+
+test "each kind of decoration is read with its own accessor" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert count_visits(mut app).is_ok()
+        assert text_of(app, "GET", "/visit/ada") == "200 welcome"
+        assert text_of(app, "GET", "/visit/bob") == "200 welcome"
+        let server = app.server()
+        let seen: Result<u64, blood_fastify.FastifyError> = server.with(seen_key()) { s => s.requests }
+        let total: Result<u64, blood_fastify.FastifyError> = server.with_shared(total_key()) { t => t.requests.load(.Relaxed) }
+        let names: Result<str, blood_fastify.FastifyError> = server.with_locked(visitors_key()) { v => std.text.join(v.names, ",") }
+        assert seen.ok() == .Some(2)
+        assert total.ok() == .Some(2)
+        assert names.ok() == .Some("ada,bob")
+        // The wrong accessor is an error, not a wrong answer.
+        assert server.with(total_key()) { _ => 0u64 }.is_err()
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

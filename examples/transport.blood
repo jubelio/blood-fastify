@@ -1,0 +1,16 @@
+namespace examples
+
+test "loopback runs the real HTTP adapter in memory" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert routes(mut app).is_ok()
+        // docs:start loopback
+        let options = blood_fastify.InjectOptions.new("POST", "/echo")
+        options.body = [0u8, 255u8, 128u8]
+        let reply = blood_fastify.dispatch_loopback(app, options)
+        assert reply.status == 201
+        assert reply.body == [0u8, 255u8, 128u8]
+        // docs:end loopback
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

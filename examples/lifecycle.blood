@@ -1,0 +1,49 @@
+namespace examples
+
+// docs:start hooks
+priv fn require_token(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    if request.header("authorization").is_some() {
+        return .Ok(())
+    }
+    // Sending here skips the handler. `OnSend` hooks still run.
+    reply.code(401)
+    reply.send_text("token required")
+}
+
+priv fn add_newline(request: blood_fastify.Request, payload: Vec<u8>) -> Result<Vec<u8>, blood_fastify.FastifyError> {
+    let result = payload.clone()
+    result.push('\n')
+    .Ok(result)
+}
+
+priv fn sell(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    .Err(blood_fastify.fastify_error(409, "SHOP_SOLD_OUT", "sold out"))
+}
+
+priv fn explain(error: blood_fastify.FastifyError, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    reply.code(error.status)
+    reply.send_text("${error.code}: ${error.message}")
+}
+
+priv fn shop(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+    // Hooks and error handlers first: a route keeps what it saw when it was added.
+    app.addHook(.OnRequest(.Fn(require_token)))
+    app.addHook(.OnSend(.Fn(add_newline)))
+    app.setErrorHandler(.Fn(explain))
+    app.post("/buy", .Fn(sell))
+}
+// docs:end hooks
+
+test "hooks can answer early and errors reach the error handler" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert shop(mut app).is_ok()
+        assert text_of(app, "POST", "/buy") == "401 token required\n"
+        let options = blood_fastify.InjectOptions.new("POST", "/buy")
+        options.headers = [blood_fastify.Header { name: "authorization", value: "x" }]
+        let reply = app.inject(options)
+        assert reply.status == 409
+        assert reply.body == std.bytes.of_str("SHOP_SOLD_OUT: sold out\n")
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

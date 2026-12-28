@@ -1,0 +1,37 @@
+namespace examples
+
+// docs:start services
+/// Anything a handler does outside its own memory goes through a service.
+pub shareable service Mailer {
+    fn send(to: str) -> Result<(), blood_fastify.FastifyError> from {};
+}
+
+pub layer Mailer.Fake: Mailer {
+    fn send(to: str) -> Result<(), blood_fastify.FastifyError> {
+        if to.contains("@") { .Ok(()) } else { .Err(blood_fastify.fastify_error(422, "MAIL_ADDRESS", "bad address $to")) }
+    }
+}
+
+pub layer MailHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, Mailer } {
+    fn has(id: str) -> bool { id == "examples/invite" || blood_fastify.Handlers.has(id) }
+    fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+        if id == "examples/invite" {
+            Mailer.send(request.param("to") ?? "")?
+            return reply.send_text("invited")
+        }
+        blood_fastify.Handlers.run(id, mut request, mut reply)
+    }
+    ..
+}
+// docs:end services
+
+test "a service handler runs against a fake" {
+    provide { blood_fastify.Handlers.Empty, Mailer.Fake, MailHandlers } {
+        let app = blood_fastify.fastify()
+        assert app.post("/invite/{to}", .Service("examples/invite")).is_ok()
+        assert app.ready().is_ok()
+        assert text_of(app, "POST", "/invite/ada@example.com") == "200 invited"
+        assert text_of(app, "POST", "/invite/ada") == "422 bad address ada"
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}

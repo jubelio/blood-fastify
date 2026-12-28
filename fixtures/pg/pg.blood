@@ -25,6 +25,7 @@ pub layer Db.Fake: Db {
 
 // docs:start keys
 /// Per worker: cheap to change, but every worker has its own count.
+@derive(Copy)
 pub struct Stats { pub queries: u64 }
 pub fn stats_key() -> blood_fastify.DecoratorKey<Stats> { blood_fastify.decorator_key("pg/stats") }
 

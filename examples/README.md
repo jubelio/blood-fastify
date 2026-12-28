@@ -1,41 +1,24 @@
-# Blood-fastify examples
+# blood-fastify examples
 
-These are small, executable examples for the current Blood-fastify MVP. Each
-`.blood` file uses the existing `blood_fastify` namespace and includes inline
-tests, so the examples can be checked without starting a server.
+Small tested programs. They are a separate package, so they use the framework the
+way your code would. The guide is in [docs.md](../docs.md).
 
 Run them from the repository root:
 
 ```sh
-blood test examples/routing.blood
-blood test examples/lifecycle.blood
-blood test examples/plugins.blood
-blood test examples/transport.blood
+blood test examples        # every example
+blood run examples.main    # the quickstart server, on port 3000
 ```
 
-Run all examples together:
+| File | Shows | Guide |
+|---|---|---|
+| `quickstart.blood` | an application, testing with `inject`, and a server that stops on Ctrl-C | [Quickstart](../docs.md#quickstart) |
+| `routing.blood` | parameters, precedence, raw bodies, a not-found handler | [Routes](../docs.md#routes) |
+| `lifecycle.blood` | answering early, changing the body, handling errors | [Lifecycle](../docs.md#lifecycle) |
+| `plugins.blood` | options, prefixes, `register` and `registerInline` | [Scoping](../docs.md#scoping) |
+| `services.blood` | a handler that does I/O through a service, tested with a fake | [Building a plugin package](../docs.md#building-a-plugin-package) |
+| `threads.blood` | per-worker, shared, and locked decorations | [Decorations](../docs.md#decorations) |
+| `shutdown.blood` | close hooks per worker and per process | [Threading model](../docs.md#threading-model) |
+| `transport.blood` | the real HTTP adapter, in memory | [App](../docs.md#app) |
 
-```sh
-blood test examples/
-```
-
-## What each example shows
-
-- `routing.blood`: text routes, static-versus-parameter precedence, duplicate
-  route conflicts, raw request-body echo, and the guard against sending a reply
-  twice.
-- `lifecycle.blood`: lifecycle hook ordering, early-send short-circuiting, and
-  replacing a failure through `onError`.
-- `plugins.blood`: nested route prefixes, parent/child/route hook ordering,
-  plugin scope isolation, and duplicate detection across scopes.
-- `transport.blood`: loopback dispatch with arbitrary raw bytes, unknown-method
-  404 handling, and captured stdout logging.
-
-## Current limits
-
-The examples are synchronous and use non-capturing Blood function values for
-handlers and hooks. Request and response bodies are raw bytes, and transport
-examples use loopback dispatch rather than a real socket server.
-
-JSON parsing, schema validation, decorators, and other deferred MVP features
-are intentionally not demonstrated here.
+For complete plugin packages, see [`fixtures/`](../fixtures).

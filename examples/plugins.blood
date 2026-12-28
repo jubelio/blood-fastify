@@ -1,0 +1,45 @@
+namespace examples
+
+// docs:start scoping
+@derive(Copy)
+priv struct Limits { pub max_items: u64 }
+priv fn limits_key() -> blood_fastify.DecoratorKey<Limits> { blood_fastify.decorator_key("examples/limits") }
+
+@derive(Copy)
+priv struct ShopOptions { pub max_items: u64 }
+impl blood_fastify.PluginOptions for ShopOptions {
+    fn prefix(o: ShopOptions) -> str { "/shop" }
+}
+
+priv fn limits_plugin(mut app: blood_fastify.Fastify, options: ShopOptions) -> Result<(), blood_fastify.FastifyError> {
+    app.decorate(limits_key(), Limits { max_items: options.max_items })
+}
+
+priv fn show_limit(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    let limits = request.server.require(limits_key())?
+    reply.send_text("max ${limits.max_items}")
+}
+
+priv fn shop_plugin(mut app: blood_fastify.Fastify, options: ShopOptions) -> Result<(), blood_fastify.FastifyError> {
+    app.requireDecorator(limits_key())?
+    app.get("/limit", .Fn(show_limit))
+}
+// docs:end scoping
+
+test "inline plugins export, registered plugins stay private" {
+    provide { blood_fastify.Handlers.Empty } {
+        let options = ShopOptions { max_items: 3 }
+        let app = blood_fastify.fastify()
+        // docs:start register
+        // Private: the decoration disappears with the plugin's scope.
+        assert app.register(limits_plugin, options).is_ok()
+        assert !app.hasDecorator(limits_key())
+        assert app.register(shop_plugin, options).is_err()
+        // Inline: later plugins can use it.
+        assert app.registerInline(limits_plugin, options).is_ok()
+        assert app.register(shop_plugin, options).is_ok()
+        assert text_of(app, "GET", "/shop/limit") == "200 max 3"
+        // docs:end register
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
