@@ -1,6 +1,6 @@
 Package {
     name: "fixture-auth"
     deps: [
-        Dep { name: "blood-fastify", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "blood_fastify", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

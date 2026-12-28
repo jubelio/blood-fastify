@@ -1,5 +1,5 @@
 Package {
-    name: "blood-fastify"
+    name: "blood_fastify"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

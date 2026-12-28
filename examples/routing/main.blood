@@ -1,4 +1,4 @@
-namespace examples
+namespace routing
 
 priv fn show_user(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
     reply.send_text("user ${request.param("id") ?? "?"} query ${request.query}")
@@ -29,6 +29,24 @@ priv fn routes(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.Fasti
     // docs:end routes
 }
 
+pub layer Routes: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+        routes(mut app)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_fastify.Handlers.Empty, Routes } {
+        match blood_fastify.serve(blood_fastify.ListenOptions { port: 3000u16 }) {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("${error.code}: ${error.message}")
+                1
+            }
+        }
+    }
+}
+
 test "routes match by method, segment, and precedence" {
     provide { blood_fastify.Handlers.Empty } {
         let app = blood_fastify.fastify()
@@ -39,6 +57,21 @@ test "routes match by method, segment, and precedence" {
         assert text_of(app, "POST", "/echo") == "201 "
         assert text_of(app, "GET", "/echo") == "404 no /echo here"
         assert app.get("/users/me", .Fn(show_me)).is_err()
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+
+test "loopback runs the real HTTP adapter in memory" {
+    provide { blood_fastify.Handlers.Empty } {
+        let app = blood_fastify.fastify()
+        assert routes(mut app).is_ok()
+        // docs:start loopback
+        let options = blood_fastify.InjectOptions.new("POST", "/echo")
+        options.body = [0u8, 255u8, 128u8]
+        let reply = blood_fastify.dispatch_loopback(app, options)
+        assert reply.status == 201
+        assert reply.body == [0u8, 255u8, 128u8]
+        // docs:end loopback
         assert blood_fastify.Fastify.close(move app).is_ok()
     }
 }

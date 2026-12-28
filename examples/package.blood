@@ -1,7 +1,0 @@
-Package {
-    name: "fastify-examples"
-    entry: "examples.main"
-    deps: [
-        Dep { name: "blood-fastify", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-    ]
-}
