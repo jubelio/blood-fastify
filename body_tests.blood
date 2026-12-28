@@ -1,0 +1,148 @@
+namespace blood_fastify
+
+/// Answers with the parsed body and the raw bytes.
+priv fn show_body(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.send_text("${std.json.encode(q.body)} raw=${std.bytes.to_str(q.raw_body) ?? "binary"}")
+}
+priv fn raw_echo(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_bytes(q.raw_body) }
+priv fn replace_raw(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    q.raw_body = std.bytes.of_str("[2]")
+    .Ok(())
+}
+priv fn code_errors(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.code(e.status)
+    r.send_text(e.code)
+}
+
+/// "status body" for one body sent to a route that shows what it got.
+priv fn post_as(method: str, content_type: Option<str>, body: str) -> str {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.setErrorHandler(.Fn(code_errors))
+        let _ = app.route(RouteOptions { method: method.clone(), path: "/", handler: .Fn(show_body), hooks: [] })
+        let options = InjectOptions.new(method, "/")
+        options.body = std.bytes.of_str(body)
+        if content_type is .Some(value) {
+            options.headers.push(Header { name: "Content-Type", value: value.clone() })
+        }
+        let reply = app.inject(options)
+        let _ = Fastify.close(move app)
+        "${reply.status} ${std.bytes.to_str(reply.body) ?? "binary"}"
+    }
+}
+
+test "a JSON body is parsed and its bytes stay available" {
+    assert post_as("POST", .Some("application/json"), "{\"a\": [1, null]}") == "200 {\"a\":[1,null]} raw={\"a\": [1, null]}"
+}
+
+test "the media type ignores case and parameters" {
+    assert post_as("POST", .Some("Application/JSON ; charset=utf-8"), "[1]") == "200 [1] raw=[1]"
+    assert post_as("PUT", .Some("TEXT/plain;charset=utf-8"), "hi") == "200 \"hi\" raw=hi"
+}
+
+test "similar media types are not JSON" {
+    assert post_as("POST", .Some("application/json-seq"), "[1]") == "200 null raw=[1]"
+    assert post_as("POST", .Some("application/problem+json"), "[1]") == "200 null raw=[1]"
+}
+
+test "a text body is a string" {
+    assert post_as("POST", .Some("text/plain"), "hi") == "200 \"hi\" raw=hi"
+    assert post_as("POST", .Some("text/plain"), "") == "200 \"\" raw="
+}
+
+test "a body of no or another type is left as bytes" {
+    assert post_as("POST", .None, "[1]") == "200 null raw=[1]"
+    assert post_as("POST", .Some("application/octet-stream"), "[1]") == "200 null raw=[1]"
+    assert post_as("POST", .None, "") == "200 null raw="
+}
+
+test "an empty JSON body is refused" {
+    assert post_as("POST", .Some("application/json"), "") == "400 FST_ERR_CTP_EMPTY_JSON_BODY"
+    assert post_as("DELETE", .Some("application/json"), "") == "400 FST_ERR_CTP_EMPTY_JSON_BODY"
+}
+
+test "a malformed JSON body is refused" {
+    for body in ["{", "[1] x", "{'a': 1}", "nul", " "] {
+        assert post_as("POST", .Some("application/json"), body) == "400 FST_ERR_CTP_INVALID_JSON_BODY"
+    }
+}
+
+test "a JSON body nested too deeply is refused" {
+    let deep: str = ""
+    for _ in 0..1000 { deep.push("[") }
+    for _ in 0..1000 { deep.push("]") }
+    assert post_as("POST", .Some("application/json"), deep) == "400 FST_ERR_CTP_INVALID_JSON_BODY"
+}
+
+test "GET, HEAD, and TRACE bodies are not parsed" {
+    for method in ["GET", "HEAD", "TRACE"] {
+        assert post_as(method, .Some("application/json"), "{") == "200 null raw={"
+    }
+}
+
+test "invalid UTF-8 in text is replaced and in JSON is refused" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.post("/", .Fn(show_body)).is_ok()
+        let options = InjectOptions.new("POST", "/")
+        options.body = ['"', 255u8, '"']
+        options.headers = [Header { name: "content-type", value: "text/plain" }]
+        assert app.inject(options).body == std.bytes.of_str("\"\\\"\u{FFFD}\\\"\" raw=binary")
+        options.headers = [Header { name: "content-type", value: "application/json" }]
+        assert app.inject(options).status == 400
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a binary upload reaches raw_body unchanged" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.post("/", .Fn(raw_echo)).is_ok()
+        let options = InjectOptions.new("POST", "/")
+        options.body = [0u8, 255u8, 128u8]
+        options.headers = [Header { name: "content-type", value: "image/png" }]
+        assert app.inject(options).body == [0u8, 255u8, 128u8]
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a preParsing hook can replace the bytes that are parsed" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.addHook(.PreParsing(.Fn(replace_raw)))
+        assert app.post("/", .Fn(show_body)).is_ok()
+        let options = InjectOptions.new("POST", "/")
+        options.payload(1u64)
+        assert app.inject(options).body == std.bytes.of_str("[2] raw=[2]")
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+test "a malformed body on an unknown route is a 400" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        let options = InjectOptions.new("POST", "/nope")
+        options.headers = [Header { name: "content-type", value: "application/json" }]
+        options.body = std.bytes.of_str("{")
+        assert app.inject(options).status == 400
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+/// A POST whose JSON is malformed.
+priv fn malformed() -> InjectOptions {
+    let options = InjectOptions.new("POST", "/")
+    options.headers = [Header { name: "content-type", value: "application/json" }]
+    options.body = std.bytes.of_str("{")
+    options
+}
+
+test "a malformed body stops before preValidation and is reported" {
+    let hooks: Vec<Hook> = [.PreParsing(.Fn(pre_parsing)), .PreValidation(.Fn(pre_validation)), .OnError(.Fn(on_error))]
+    assert run_case_with(malformed(), hooks, .Fn(ok_handler), [.Fn(code_errors)]) == "400 FST_ERR_CTP_INVALID_JSON_BODY h0 | preParsing onError:FST_ERR_CTP_INVALID_JSON_BODY"
+}
+
+test "a hook that answers before parsing wins over a malformed body" {
+    let hooks: Vec<Hook> = [.PreParsing(.Fn(early)), .OnError(.Fn(on_error))]
+    assert run_case_with(malformed(), hooks, .Fn(ok_handler), []) == "401 denied h0 | early"
+}

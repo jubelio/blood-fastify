@@ -1,0 +1,33 @@
+namespace blood_fastify
+
+/// Fill `request.body` from `raw_body`, by content type. Runs between the
+/// `PreParsing` and `PreValidation` hooks.
+priv fn parse_body(mut request: Request) -> Result<(), FastifyError> {
+    if request.method == "GET" || request.method == "HEAD" || request.method == "TRACE" {
+        return .Ok(())
+    }
+    match media_type(request) {
+        "application/json" => {
+            if request.raw_body.is_empty() {
+                return .Err(fastify_error(400, "FST_ERR_CTP_EMPTY_JSON_BODY", "Body cannot be empty when content-type is set to 'application/json'"))
+            }
+            let parsed = try { std.json.decode_bytes<std.json.Value>(request.raw_body)? }
+            match move parsed {
+                .Ok(value) => { request.body = value }
+                .Err(_) => {
+                    return .Err(fastify_error(400, "FST_ERR_CTP_INVALID_JSON_BODY", "Body is not valid JSON but content-type is set to 'application/json'"))
+                }
+            }
+        }
+        "text/plain" => { request.body = .Str(std.text.from_utf8_lossy(request.raw_body)) }
+        _ => { request.unsupported = !request.raw_body.is_empty() }
+    }
+    .Ok(())
+}
+
+/// The content type in lower case without parameters, or empty.
+priv fn media_type(request: Request) -> str {
+    let value = request.header("content-type") ?? ""
+    let end = value.find(";") ?? value.len()
+    std.text.ascii_lower_str(value[0..end].trim())
+}

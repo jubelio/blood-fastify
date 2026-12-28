@@ -82,9 +82,13 @@ priv fn all_hooks() -> Vec<Hook> {
 
 /// "status body | step step ..." for one request.
 priv fn run_case(hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>) -> str {
+    run_case_with(InjectOptions.new("GET", "/"), hooks, handler, error_handlers)
+}
+
+priv fn run_case_with(options: InjectOptions, hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>) -> str {
     let d = decorations_primary()
     assert put_worker(mut d.server, mut d.owned, trace_key(), Trace { steps: [] }).is_ok()
-    let request = request_new(InjectOptions.new("GET", "/"), [], d.server)
+    let request = request_new(options, [], d.server)
     let reply = provide { Handlers.Empty } { run_lifecycle(hooks, handler, error_handlers, mut request) }
     request_release(move request)
     let steps: Result<str, FastifyError> = d.server.with(trace_key()) { t => std.text.join(t.steps, " ") }
