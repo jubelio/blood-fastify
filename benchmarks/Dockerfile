@@ -38,3 +38,13 @@ FROM debian:trixie-slim AS blood
 COPY --from=blood-build /blood_server /blood_server
 USER nobody
 CMD ["/blood_server"]
+
+FROM node:26.12.1-trixie-slim AS fastify
+ENV NODE_ENV=production
+WORKDIR /app
+COPY benchmarks/fastify_server/package.json benchmarks/fastify_server/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY benchmarks/fastify_server/ ./
+USER node
+CMD ["node", "server.js"]
+
