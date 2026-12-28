@@ -153,12 +153,7 @@ test "every requested worker runs, even beyond the CPU count" {
             let options = ListenOptions { port: 18477u16, workers: wanted, drain_ms: 100 }
             scope {
                 let server = fork { listen(options, stop).is_ok() }
-                let built: u64 = 0
-                for _ in 0..200 {
-                    built = built_count()
-                    if built >= wanted { break }
-                    std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
-                }
+                let built = wait_for_builds(wanted)
                 stop.store(true, .Release)
                 let served = std.tasks.Task.join_ok(move server)
                 assert served
@@ -167,6 +162,15 @@ test "every requested worker runs, even beyond the CPU count" {
             }
         }
     }
+}
+
+/// The number of workers built, once it reaches `wanted` or two seconds pass.
+priv fn wait_for_builds(wanted: u64) -> u64 needs { std.sys.Stdio.CaptureControl, std.tasks.Tasks } {
+    for _ in 0..200 {
+        if built_count() >= wanted { break }
+        std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
+    }
+    built_count()
 }
 
 priv fn built_count() -> u64 needs { std.sys.Stdio.CaptureControl } {
