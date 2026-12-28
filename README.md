@@ -12,7 +12,7 @@ This is a community project, not an official part of Blood or Fastify.
 > Handlers are **synchronous**: a slow handler blocks the other connections on its
 > worker, while other workers keep serving. For handlers that wait on I/O, set
 > timeouts and raise `workers`, which makes blocking rarer but does not remove it.
-> There is no TLS, streaming, JSON, or schema validation.
+> There is no TLS, streaming, or schema validation.
 
 **Writing a plugin?** Read the
 [contract for external developers](docs.md#contract-for-external-developers)
