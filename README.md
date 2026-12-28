@@ -1,8 +1,12 @@
 # blood-fastify
 
+![blood-fastify: requests flow like blood cells through one artery into four worker capillaries; one is blocked by a slow cell while the others keep flowing](assets/banner.svg)
+
 A [Fastify](https://fastify.dev)-shaped HTTP framework for
 [Blood](https://github.com/anomalyco/blood): routes, lifecycle hooks, plugins,
 and typed decorations, served on several threads.
+
+This is a community project, not an official part of Blood or Fastify.
 
 > **Pre-alpha.** Blood itself is pre-alpha, and this API can change at any time.
 > Handlers are **synchronous**: a slow handler blocks the other connections on its
