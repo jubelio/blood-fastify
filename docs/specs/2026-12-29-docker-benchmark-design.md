@@ -40,7 +40,8 @@ containers behind.
 - **Servers:** Fastify keeps the response schemas from `fastify/benchmarks`. Its
   slow handler awaits; Blood's blocks its worker, as handlers do today.
 - **Load:** `autocannon` with several workers and 100 connections, or 20 for
-  the slow case. Each case gets a warm-up and three measured rounds, alternating between servers.
+  the slow case. Each case but the slow one gets a warm-up, and all get three
+  measured rounds, alternating between servers.
 
 ## Constraints
 

@@ -29,6 +29,10 @@ clean() {
   for image in "${IMAGES[@]}"; do
     if docker image inspect "$image" > /dev/null 2>&1; then docker image rm "$image" >&2; fi
   done
+  # Rebuilding leaves the image it replaced without a name.
+  ids=$(docker image ls -q --filter "label=$LABEL" --filter dangling=true)
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker image rm $ids >&2
 }
 
 quick='' save='' allow_poll=''
@@ -49,7 +53,8 @@ done
 
 if [ -n "$quick" ]; then rounds=1 warmup=1 seconds=2; else rounds=3 warmup=5 seconds=10; fi
 
-export COMPOSE_PROJECT_NAME=${BENCH_PROJECT:-blood-fastify-bench-$$}
+# Always prefixed: cleanup removes the whole project, so it must never be someone else's.
+export COMPOSE_PROJECT_NAME=blood-fastify-bench-${BENCH_PROJECT:-$$}
 export WORKERS=1 SERVER_CPUS=0 LOAD_CPUS=0
 work=$(mktemp -d)
 
@@ -81,8 +86,11 @@ container runtime that does. Use --allow-poll to measure anyway."
   poll=1
 }
 
-log "building..."
-docker compose build >&2
+# run_test.sh builds once and then runs several of these side by side.
+if [ -z "${BENCH_SKIP_BUILD:-}" ]; then
+  log "building..."
+  docker compose build >&2
+fi
 topology=$(tool sh -c 'lscpu -p=CPU,CORE,SOCKET | node topology.mjs' < /dev/null)
 eval "$topology"
 export LOAD_CPUS
@@ -119,7 +127,7 @@ tool node report.mjs "$rounds" $WORKER_COUNTS < "$work/rows" > "$work/table" || 
     echo "**Blood used its \`Poll\` event loop**, because \`io_uring\` was unavailable in this container. These numbers do not show its default loop on Linux."
     echo
   fi
-  echo "Median of $rounds round(s) of $seconds s, each after $warmup s of warm-up. 100 connections; 20 for the slow case."
+  echo "Median of $rounds round(s) of $seconds s, each after $warmup s of warm-up. 100 connections; 20 and no warm-up for the slow case."
 } >> "$work/table"
 cat "$work/table"
 

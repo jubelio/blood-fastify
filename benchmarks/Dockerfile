@@ -35,11 +35,13 @@ COPY . .
 RUN blood --frozen build blood_server.main --release -o /blood_server
 
 FROM debian:trixie-slim AS blood
+LABEL blood-fastify.bench=true
 COPY --from=blood-build /blood_server /blood_server
 USER nobody
 CMD ["/blood_server"]
 
 FROM node:26.12.1-trixie-slim AS fastify
+LABEL blood-fastify.bench=true
 ENV NODE_ENV=production
 WORKDIR /app
 COPY benchmarks/fastify_server/package.json benchmarks/fastify_server/package-lock.json ./
@@ -49,6 +51,7 @@ USER node
 CMD ["node", "server.js"]
 
 FROM node:26.12.1-trixie-slim AS load
+LABEL blood-fastify.bench=true
 WORKDIR /app
 COPY benchmarks/load/package.json benchmarks/load/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund

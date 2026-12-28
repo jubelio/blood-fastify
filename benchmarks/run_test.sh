@@ -15,15 +15,15 @@ expect_status() { [ "$2" -eq "$3" ] || fail "$1" "exit $2, expected $3: $(tail -
 
 expect_nothing_left() {
   local left
-  left=$(docker ps -aq --filter "label=com.docker.compose.project=bench-test-$1"
-         docker network ls -q --filter "label=com.docker.compose.project=bench-test-$1")
+  left=$(docker ps -aq --filter "label=com.docker.compose.project=blood-fastify-bench-test-$1"
+         docker network ls -q --filter "label=com.docker.compose.project=blood-fastify-bench-test-$1")
   [ -z "$left" ] || fail "$1" "left behind: $left"
 }
 
 # start NAME ARGS...: run in the background, with its own project and logs.
 start() {
   local name=$1; shift
-  BENCH_PROJECT="bench-test-$name" ./run.sh "$@" > "$logs/$name.out" 2> "$logs/$name.err" &
+  BENCH_SKIP_BUILD=1 BENCH_PROJECT="test-$name" ./run.sh "$@" > "$logs/$name.out" 2> "$logs/$name.err" &
 }
 
 # until_measuring NAME PID
@@ -46,6 +46,11 @@ done
 # Build once, so that the parallel runs below only use the cache.
 docker compose build > "$logs/build" 2>&1 || { tail -n 20 "$logs/build"; exit 1; }
 
+# Someone else's project, with the name that the quick run is given. It must survive.
+decoy() { docker compose -p test-quick -f - "$@"; }
+decoy_file='services: { decoy: { image: blood-fastify-bench/load, network_mode: none, command: ["node", "-e", "setInterval(() => {}, 1000)"] } }'
+echo "$decoy_file" | decoy up -d > "$logs/decoy" 2>&1 || fail decoy "$(cat "$logs/decoy")"
+
 start quick --quick --allow-poll; quick=$!
 start interrupt --quick --allow-poll; interrupt=$!
 start killed --quick --allow-poll; killed=$!
@@ -54,7 +59,7 @@ BENCH_SECCOMP=builtin start seccomp --quick; seccomp=$!
 
 # First, while Blood is still the server being measured.
 until_measuring killed $killed
-docker kill "$(docker ps -q --filter label=com.docker.compose.project=bench-test-killed --filter label=com.docker.compose.service=blood)" > /dev/null \
+docker kill "$(docker ps -q --filter label=com.docker.compose.project=blood-fastify-bench-test-killed --filter label=com.docker.compose.service=blood)" > /dev/null \
   || fail killed "no server to kill"
 until_measuring interrupt $interrupt
 kill -INT -- "-$interrupt"
@@ -75,9 +80,15 @@ wait $quick; expect_status quick $? 0
 ! grep -q failed "$logs/quick.out" || fail quick "a case failed"
 expect_nothing_left quick
 cat "$logs/quick.out"
+[ -n "$(docker ps -q --filter label=com.docker.compose.project=test-quick)" ] || fail quick "removed another project's container"
+echo "$decoy_file" | decoy down -t 0 > "$logs/decoy" 2>&1
 
+# Docker leaves the old image untagged when a rebuild replaces it.
+old=$(printf 'FROM blood-fastify-bench/load\nLABEL superseded=true\n' | docker build -q -)
+docker image inspect "$old" > /dev/null || fail clean "no superseded image to test with"
 ./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
 [ -z "$(docker images -q 'blood-fastify-bench/*')" ] || fail clean "images remain"
+! docker image inspect "$old" > /dev/null 2>&1 || fail clean "a superseded image remains"
 docker image inspect node:26.12.1-trixie-slim > /dev/null 2>&1 || fail clean "removed the Node base image"
 ./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
 
