@@ -1,0 +1,15 @@
+namespace pg
+
+// docs:start tests
+test "health runs a query through the fake database" {
+    provide { blood_fastify.Handlers.Empty, Db.Fake, PgHandlers } {
+        let app = blood_fastify.fastify()
+        assert app.registerInline(plugin, Options { keep_recent: true }).is_ok()
+        assert app.ready().is_ok()
+        let reply = app.inject(blood_fastify.InjectOptions.new("GET", "/pg/health"))
+        assert reply.status == 200
+        assert reply.body == std.bytes.of_str("fake:select 1")
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+// docs:end tests

@@ -1,0 +1,84 @@
+// A stand-in for a database plugin. `Db.Live` reads the clock instead of a real
+// database, which is enough to prove that a handler can reach a host service.
+namespace pg
+
+// docs:start service
+/// What this package offers to other packages' handlers.
+pub shareable service Db {
+    fn query(sql: str) -> Result<str, blood_fastify.FastifyError> from {};
+}
+
+pub layer Db.Live: Db needs { std.sys.Clock } {
+    fn query(sql: str) -> Result<str, blood_fastify.FastifyError> { .Ok("live@${std.sys.Clock.now()}:$sql") }
+}
+
+/// For tests: answers without a database, and fails on "bad".
+pub layer Db.Fake: Db {
+    fn query(sql: str) -> Result<str, blood_fastify.FastifyError> {
+        if sql == "bad" {
+            return .Err(blood_fastify.fastify_error(502, "PG_QUERY", "query failed: $sql"))
+        }
+        .Ok("fake:$sql")
+    }
+}
+// docs:end service
+
+// docs:start keys
+/// Per worker: cheap to change, but every worker has its own count.
+pub struct Stats { pub queries: u64 }
+pub fn stats_key() -> blood_fastify.DecoratorKey<Stats> { blood_fastify.decorator_key("pg/stats") }
+
+/// Shared by the whole process, without a lock.
+pub struct Totals { pub queries: std.sync.Atomic<u64> }
+pub fn totals_key() -> blood_fastify.DecoratorKey<Totals> { blood_fastify.decorator_key("pg/totals") }
+
+/// Shared by the whole process, behind a mutex.
+pub struct Recent { pub statements: Vec<str> }
+pub fn recent_key() -> blood_fastify.DecoratorKey<Recent> { blood_fastify.decorator_key("pg/recent") }
+// docs:end keys
+
+// docs:start plugin
+@derive(Copy)
+pub struct Options { pub keep_recent: bool }
+impl blood_fastify.PluginOptions for Options {
+    fn prefix(o: Options) -> str { "/pg" }
+}
+
+pub fn plugin(mut app: blood_fastify.Fastify, options: Options) -> Result<(), blood_fastify.FastifyError> {
+    app.decorate(stats_key(), Stats { queries: 0 })?
+    // These two run once per process, however many workers there are.
+    app.decorateShared(totals_key()) { => Totals { queries: std.sync.Atomic.new(0u64) } }?
+    if options.keep_recent {
+        app.decorateLocked(recent_key()) { => Recent { statements: [] } }?
+    }
+    app.get("/pg/health", .Service("pg/health"))
+}
+// docs:end plugin
+
+// docs:start helper
+/// Run a query and count it. Handlers in any package can call this.
+pub fn run_query(server: blood_fastify.Server, sql: str) -> Result<str, blood_fastify.FastifyError> needs { Db } {
+    let rows = Db.query(sql)?
+    server.with_mut(stats_key()) { stats => stats.queries += 1 }?
+    server.with_shared(totals_key()) { totals => let _ = totals.queries.fetch_add(1u64, .Relaxed) }?
+    if server.has(recent_key()) {
+        server.with_locked(recent_key()) { recent => recent.statements.push(sql.clone()) }?
+    }
+    .Ok(rows)
+}
+// docs:end helper
+
+// docs:start handlers
+pub layer PgHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, Db } {
+    fn has(id: str) -> bool { id == "pg/health" || blood_fastify.Handlers.has(id) }
+    fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+        if id == "pg/health" {
+            let rows = run_query(request.server, "select 1")?
+            return reply.send_text(rows)
+        }
+        blood_fastify.Handlers.run(id, mut request, mut reply)
+    }
+    // Forward every operation this layer does not implement.
+    ..
+}
+// docs:end handlers

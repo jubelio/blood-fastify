@@ -1,0 +1,29 @@
+namespace app
+
+// docs:start app
+/// One handler that uses two packages that do not know about each other.
+priv fn users(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> needs { pg.Db } {
+    let name: str = request.with(auth.user_key()) { user => user.name.clone() }?
+    let rows = pg.run_query(request.server, "users")?
+    reply.send_text("$name $rows")
+}
+
+pub layer AppHandlers: blood_fastify.Handlers needs { blood_fastify.Handlers, pg.Db } {
+    fn has(id: str) -> bool { id == "app/users" || blood_fastify.Handlers.has(id) }
+    fn run(id: str, mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+        if id == "app/users" { return users(mut request, mut reply) }
+        blood_fastify.Handlers.run(id, mut request, mut reply)
+    }
+    ..
+}
+
+pub fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> {
+    app.registerInline(pg.plugin, pg.Options { keep_recent: false })?
+    app.registerInline(auth.plugin, blood_fastify.NoOptions {})?
+    app.get("/users", .Service("app/users"))
+}
+
+pub layer App: blood_fastify.Application {
+    fn build(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify.FastifyError> { build(mut app) }
+}
+// docs:end app

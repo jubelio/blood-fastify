@@ -1,0 +1,108 @@
+namespace blood_fastify
+
+// Behaviors taken from fastify/fastify at
+// 683453c4734ec0e15e11de66d1ce659a232a9776, rewritten for this API.
+// They are not JavaScript compatibility tests. Behavior that differs on purpose
+// is listed under "Differences from Fastify" in docs.md.
+
+priv fn hello(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("hello world") }
+priv fn hello_early(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("hello") }
+priv fn never(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("handler ran") }
+priv fn parent_hook(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.header("x-order", "parent")
+    .Ok(()) }
+priv fn child_hook(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.header("x-order", "child")
+    .Ok(()) }
+priv fn error_with_hooks(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.code(500)
+    r.send_text("custom ${e.code}")
+}
+priv fn order(app: Fastify, path: str) -> str needs { Handlers } {
+    let values: Vec<str> = []
+    for header in app.inject(InjectOptions.new("GET", path)).headers { values.push(header.value.clone()) }
+    std.text.join(values, ",")
+}
+priv fn child_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> {
+    app.addHook(.OnRequest(.Fn(child_hook)))
+    app.get("/route", .Fn(hello))
+}
+priv fn first_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> { app.get("/first", .Fn(hello)) }
+priv fn outer_plugin(mut app: Fastify, options: Prefix) -> Result<(), FastifyError> { app.register(first_plugin, Prefix { version: 2 }) }
+
+// Upstream: test/route.1.test.js, "route - get", and test/sync-routes.test.js, "sync route".
+test "fastify static route" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/", .Fn(hello)).is_ok()
+        assert body_of(app, "GET", "/") == "200 hello world"
+        assert body_of(app, "GET", "/missing") == "404 not found"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/find-route.test.js. Fastify's :artistId is written {artistId}.
+test "fastify path parameter route" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/artists/{artistId}", .Fn(hello)).is_ok()
+        assert body_of(app, "GET", "/artists/42") == "200 hello world"
+        assert body_of(app, "GET", "/books/42") == "404 not found"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/throw.test.js, "Fastify should throw on multiple assignment to the same route".
+test "fastify duplicate route" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.get("/", .Fn(hello)).is_ok()
+        assert code_of(app.get("/", .Fn(hello))) == "FST_ERR_DUPLICATED_ROUTE"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/hooks-async.test.js, "early termination, onRequest async".
+test "fastify early onRequest send" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.addHook(.OnRequest(.Fn(hello_early)))
+        assert app.get("/", .Fn(never)).is_ok()
+        assert body_of(app, "GET", "/") == "200 hello"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/500s.test.js, "custom 500 with hooks".
+test "fastify custom 500" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.setErrorHandler(.Fn(error_with_hooks))
+        assert app.get("/", .Fn(fails)).is_ok()
+        assert body_of(app, "GET", "/") == "500 custom HANDLER"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/route-prefix.test.js, "Prefix options should add a prefix for all the routes
+// inside a register / 1".
+test "fastify nested prefixes" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        assert app.register(outer_plugin, Prefix { version: 1 }).is_ok()
+        assert body_of(app, "GET", "/v1/v2/first") == "200 hello world"
+        assert body_of(app, "GET", "/first") == "404 not found"
+        assert Fastify.close(move app).is_ok()
+    }
+}
+
+// Upstream: test/hooks.test.js, "onRequest hook should support encapsulation / 1".
+test "fastify hooks run parent first and do not leak" {
+    provide { Handlers.Empty } {
+        let app = fastify()
+        app.addHook(.OnRequest(.Fn(parent_hook)))
+        assert app.register(child_plugin, Prefix { version: 1 }).is_ok()
+        assert app.get("/parent", .Fn(hello)).is_ok()
+        assert order(app, "/v1/route") == "parent,child"
+        assert order(app, "/parent") == "parent"
+        assert Fastify.close(move app).is_ok()
+    }
+}

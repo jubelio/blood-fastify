@@ -1,0 +1,24 @@
+namespace auth
+
+// docs:start auth
+pub struct User { pub name: str }
+pub fn user_key() -> blood_fastify.DecoratorKey<User> { blood_fastify.decorator_key("auth/user") }
+
+/// Attach the user to the request, or answer 401. Later hooks and the handler
+/// read it with `request.with(auth.user_key())`.
+priv fn authenticate(mut request: blood_fastify.Request, mut reply: blood_fastify.Reply) -> Result<(), blood_fastify.FastifyError> {
+    match request.header("x-user") {
+        .Some(name) => request.decorate(user_key(), User { name: name.clone() })
+        .None => {
+            reply.code(401)
+            reply.send_text("who are you?")
+        }
+    }
+}
+
+/// Use `registerInline`, before the routes that need a user.
+pub fn plugin(mut app: blood_fastify.Fastify, options: blood_fastify.NoOptions) -> Result<(), blood_fastify.FastifyError> {
+    app.addHook(.OnRequest(.Fn(authenticate)))
+    .Ok(())
+}
+// docs:end auth

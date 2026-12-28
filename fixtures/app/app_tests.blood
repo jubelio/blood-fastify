@@ -1,0 +1,90 @@
+namespace app
+
+priv fn get(app: blood_fastify.Fastify, path: str) -> str needs { blood_fastify.Handlers } {
+    let options = blood_fastify.InjectOptions.new("GET", path)
+    options.headers = [blood_fastify.Header { name: "X-User", value: "ada" }]
+    let reply = app.inject(options)
+    "${reply.status} ${std.bytes.to_str(reply.body) ?? "not text"}"
+}
+
+test "one request uses types and services from two packages" {
+    provide { blood_fastify.Handlers.Empty, pg.Db.Fake, pg.PgHandlers, AppHandlers } {
+        let app = blood_fastify.fastify()
+        assert build(mut app).is_ok()
+        assert app.ready().is_ok()
+        assert get(app, "/users") == "200 ada fake:users"
+        assert get(app, "/pg/health") == "200 fake:select 1"
+        let queries: Result<u64, blood_fastify.FastifyError> = app.server().with(pg.stats_key()) { stats => stats.queries }
+        assert queries.ok() == .Some(2)
+        assert app.inject(blood_fastify.InjectOptions.new("GET", "/users")).status == 401
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+
+test "the live layer replaces the fake without changing the plugin" {
+    provide { std.sys.Clock.Fixed, blood_fastify.Handlers.Empty, pg.Db.Live, pg.PgHandlers, AppHandlers } {
+        let app = blood_fastify.fastify()
+        assert build(mut app).is_ok()
+        assert get(app, "/users") == "200 ada live@0:users"
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+
+// docs:start ready
+test "every plugin layer is provided" {
+    // PgHandlers is missing here, so `ready` reports it.
+    provide { blood_fastify.Handlers.Empty, pg.Db.Fake, AppHandlers } {
+        let app = blood_fastify.fastify()
+        assert build(mut app).is_ok()
+        match app.ready() {
+            .Ok(_) => { assert false }
+            .Err(error) => { assert error.code == "FST_ERR_HANDLER_MISSING" }
+        }
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+// docs:end ready
+
+test "many requests do not run out of boxes" {
+    provide { blood_fastify.Handlers.Empty, pg.Db.Fake, pg.PgHandlers, AppHandlers } {
+        let app = blood_fastify.fastify()
+        assert build(mut app).is_ok()
+        for _ in 0..70000 { assert get(app, "/users") == "200 ada fake:users" }
+        assert blood_fastify.Fastify.close(move app).is_ok()
+    }
+}
+
+priv fn fetch(port: u16) -> bool needs { http.Client, std.tasks.Tasks } {
+    for _ in 0..200 {
+        let answer = try {
+            let response = http.Client.get("http://127.0.0.1:$port/users", http.RequestOptions { headers: [("x-user", "ada")] })?
+            let body = std.bytes.to_str(response.body) ?? ""
+            response.status == 200 && body.starts_with("ada live@")
+        }
+        match answer {
+            .Ok(good) => { return good }
+            .Err(_) => { std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => return false } }
+        }
+    }
+    false
+}
+
+test "the same app serves with four workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { blood_fastify.Handlers.Empty, pg.Db.Live, pg.PgHandlers, AppHandlers, App, http.LiteralLookup, http.ClientFetch(local) } {
+            let stop = std.sync.Atomic.new(false)
+            let options = blood_fastify.ListenOptions { port: 18476u16, workers: 4, drain_ms: 200 }
+            scope {
+                let server = fork { blood_fastify.listen(options, stop).is_ok() }
+                let ids: Vec<u64> = []
+                for i in 0..200 { ids.push(i) }
+                let answers = std.tasks.par_map(ids) { _ => fetch(18476u16) }
+                stop.store(true, .Release)
+                let served = std.tasks.Task.join_ok(move server)
+                assert served
+                for answer in answers { assert answer }
+            }
+        }
+    }
+}
