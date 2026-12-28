@@ -1,0 +1,149 @@
+namespace blood_fastify
+
+@derive(Copy, Eq)
+priv enum Stage {
+    OnRequest
+    PreParsing
+    PreValidation
+    Validation
+    PreHandler
+    PreSerialization
+    OnSend
+    Other
+}
+
+priv fn hook_stage(hook: Hook) -> Stage {
+    match hook {
+        .OnRequest(_) => .OnRequest
+        .PreParsing(_) => .PreParsing
+        .PreValidation(_) => .PreValidation
+        .Validation(_) => .Validation
+        .PreHandler(_) => .PreHandler
+        .PreSerialization(_) => .PreSerialization
+        .OnSend(_) => .OnSend
+        .OnError(_) | .OnResponse(_) | .OnClose(_) | .OnSharedClose(_) => .Other
+    }
+}
+
+/// Run one request to a finished reply. `error_handlers` goes from outermost to
+/// innermost. The numbered rules are in the design spec under "Lifecycle".
+priv fn run_lifecycle(hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>, mut request: Request) -> Reply needs { Handlers } {
+    let reply = Reply.new()
+    let failure: Option<FastifyError> = .None
+    // Each payload stage runs at most once, so a failing one cannot repeat.
+    let serialize = true
+    let send = true
+    match produce(hooks, handler, mut request, mut reply) {
+        .Ok(from_handler) => { serialize = from_handler }
+        .Err(error) => { failure = .Some(error) }
+    }
+    while true {
+        if failure is .Some(error) {
+            reply = answer_error(hooks, error_handlers, error, mut request)
+            failure = .None
+        }
+        if serialize {
+            serialize = false
+            if apply_payload_hooks(hooks, .PreSerialization, request, mut reply) is .Err(error) {
+                failure = .Some(error)
+                continue
+            }
+        }
+        if send {
+            send = false
+            if apply_payload_hooks(hooks, .OnSend, request, mut reply) is .Err(error) {
+                failure = .Some(error)
+                continue
+            }
+        }
+        break
+    }
+    for hook in hooks {
+        if hook is .OnResponse(target) {
+            call_response_observer(target, request, reply)
+        }
+    }
+    reply
+}
+
+/// Run the request hooks and the handler. `.Ok(false)` means a hook answered early.
+priv fn produce(hooks: Vec<Hook>, handler: RequestTarget, mut request: Request, mut reply: Reply) -> Result<bool, FastifyError> needs { Handlers } {
+    for stage in [Stage.OnRequest, Stage.PreParsing, Stage.PreValidation, Stage.Validation, Stage.PreHandler] {
+        for hook in hooks {
+            if hook_stage(hook) != stage {
+                continue
+            }
+            match hook {
+                .OnRequest(target) | .PreParsing(target) | .PreValidation(target) | .Validation(target) | .PreHandler(target) => {
+                    let result = call_request(target, mut request, mut reply)
+                    settle(result, mut reply)?
+                }
+                _ => {}
+            }
+            if reply.sent {
+                return .Ok(false)
+            }
+        }
+    }
+    let result = call_request(handler, mut request, mut reply)
+    settle(result, mut reply)?
+    reply.sent = true
+    .Ok(true)
+}
+
+/// Once a reply is sent, a later error is only recorded.
+priv fn settle(result: Result<(), FastifyError>, mut reply: Reply) -> Result<(), FastifyError> {
+    match result {
+        .Ok(_) => .Ok(())
+        .Err(error) => {
+            if !reply.sent {
+                return .Err(error.clone())
+            }
+            if reply.late_error.is_none() {
+                reply.late_error = .Some(error.clone())
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Report `error` to the observers, then let the error handlers answer it.
+priv fn answer_error(hooks: Vec<Hook>, error_handlers: Vec<ErrorTarget>, error: FastifyError, mut request: Request) -> Reply needs { Handlers } {
+    for hook in hooks {
+        if hook is .OnError(target) {
+            call_error_observer(target, error, request)
+        }
+    }
+    let current = error.clone()
+    for i in 0..error_handlers.len() {
+        let reply = Reply.new()
+        let result = call_error(error_handlers[error_handlers.len() - 1 - i], current, mut request, mut reply)
+        match settle(result, mut reply) {
+            .Ok(_) => {
+                reply.sent = true
+                return reply
+            }
+            .Err(next) => { current = next }
+        }
+    }
+    let reply = Reply.new()
+    reply.status = current.status
+    reply.body = std.bytes.of_str(current.message)
+    reply.sent = true
+    reply
+}
+
+priv fn apply_payload_hooks(hooks: Vec<Hook>, stage: Stage, request: Request, mut reply: Reply) -> Result<(), FastifyError> needs { Handlers } {
+    for hook in hooks {
+        if hook_stage(hook) != stage {
+            continue
+        }
+        match hook {
+            .PreSerialization(target) | .OnSend(target) => {
+                reply.body = call_payload(target, request, reply.body)?
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}

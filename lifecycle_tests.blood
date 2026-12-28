@@ -1,0 +1,148 @@
+namespace blood_fastify
+
+priv struct Trace { steps: Vec<str> }
+priv fn trace_key() -> DecoratorKey<Trace> { decorator_key("test/trace") }
+
+priv fn mark(request: Request, step: str) {
+    let _ = request.server.with_mut(trace_key()) { t => t.steps.push(step.clone()) }
+}
+
+priv fn payload_plus(payload: Vec<u8>, suffix: str) -> Vec<u8> {
+    let result = payload.clone()
+    result.push_bytes(std.bytes.of_str(suffix))
+    result
+}
+
+priv fn boom(code: str) -> FastifyError { fastify_error(503, code, "boom $code") }
+
+priv fn on_request(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "onRequest")
+    .Ok(()) }
+priv fn pre_parsing(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "preParsing")
+    .Ok(()) }
+priv fn pre_validation(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "preValidation")
+    .Ok(()) }
+priv fn validation(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "validation")
+    .Ok(()) }
+priv fn pre_handler(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "preHandler")
+    .Ok(()) }
+priv fn pre_serialization(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { mark(q, "preSerialization")
+    .Ok(payload_plus(p, "+ser")) }
+priv fn on_send(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { mark(q, "onSend")
+    .Ok(payload_plus(p, "+send")) }
+priv fn on_send_fails(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { mark(q, "onSend")
+    .Err(boom("SEND")) }
+priv fn ser_fails(q: Request, p: Vec<u8>) -> Result<Vec<u8>, FastifyError> { mark(q, "preSerialization")
+    .Err(boom("SER")) }
+priv fn on_error(e: FastifyError, q: Request) { mark(q, "onError:${e.code}") }
+priv fn on_response(q: Request, r: Reply) {
+    let late = match r.lateError() {
+        .Some(e) => ":${e.code}"
+        .None => ""
+    }
+    mark(q, "onResponse$late")
+}
+
+priv fn ok_handler(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "handler")
+    r.send_text("ok") }
+priv fn silent_handler(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.code(204)
+    .Ok(()) }
+priv fn status_500(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.code(500)
+    r.send_text("plain") }
+priv fn fails(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.header("x-partial", "1")
+    .Err(boom("HANDLER")) }
+priv fn sends_then_fails(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { let _ = r.send_text("first")
+    .Err(boom("LATE")) }
+priv fn sends_twice(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_text("first")?
+    r.send_text("second") }
+priv fn early(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "early")
+    r.code(401)
+    r.send_text("denied") }
+
+priv fn inner_handles(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "inner:${e.code}")
+    r.code(e.status)
+    r.send_text("inner") }
+priv fn inner_passes(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "inner:${e.code}")
+    r.header("x-inner", "1")
+    .Err(boom("INNER")) }
+priv fn outer_handles(e: FastifyError, mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "outer:${e.code}")
+    r.send_text("outer") }
+
+priv fn all_hooks() -> Vec<Hook> {
+    [
+        .OnRequest(.Fn(on_request)), .PreParsing(.Fn(pre_parsing)), .PreValidation(.Fn(pre_validation)),
+        .Validation(.Fn(validation)), .PreHandler(.Fn(pre_handler)), .PreSerialization(.Fn(pre_serialization)),
+        .OnSend(.Fn(on_send)), .OnError(.Fn(on_error)), .OnResponse(.Fn(on_response)),
+    ]
+}
+
+/// "status body | step step ..." for one request.
+priv fn run_case(hooks: Vec<Hook>, handler: RequestTarget, error_handlers: Vec<ErrorTarget>) -> str {
+    let d = decorations_primary()
+    assert put_worker(mut d.server, mut d.owned, trace_key(), Trace { steps: [] }).is_ok()
+    let request = request_new(InjectOptions.new("GET", "/"), [], d.server)
+    let reply = provide { Handlers.Empty } { run_lifecycle(hooks, handler, error_handlers, mut request) }
+    request_release(move request)
+    let steps: Result<str, FastifyError> = d.server.with(trace_key()) { t => std.text.join(t.steps, " ") }
+    decorations_release(move d)
+    assert reply.is_sent()
+    let body = std.bytes.to_str(reply.body) ?? "not text"
+    let headers = reply.headers.len()
+    "${reply.status} $body h$headers | ${steps.ok().unwrap_or("no trace")}"
+}
+
+test "stages run in order and payload hooks change the body" {
+    assert run_case(all_hooks(), .Fn(ok_handler), []) == "200 ok+ser+send h0 | onRequest preParsing preValidation validation preHandler handler preSerialization onSend onResponse"
+}
+
+test "hooks of one stage run in the order given" {
+    let hooks: Vec<Hook> = [.PreHandler(.Fn(pre_handler)), .OnRequest(.Fn(on_request)), .OnRequest(.Fn(pre_parsing))]
+    assert run_case(hooks, .Fn(ok_handler), []) == "200 ok h0 | onRequest preParsing preHandler handler"
+}
+
+test "an early send skips to onSend" {
+    let hooks = all_hooks()
+    hooks.push(.PreValidation(.Fn(early)))
+    hooks.push(.PreValidation(.Fn(pre_validation)))
+    assert run_case(hooks, .Fn(ok_handler), []) == "401 denied+send h0 | onRequest preParsing preValidation early onSend onResponse"
+}
+
+test "a handler that does not send answers with the reply as it stands" {
+    assert run_case([], .Fn(silent_handler), []) == "204  h0 | "
+}
+
+test "status 500 without an error is an ordinary response" {
+    assert run_case([.OnError(.Fn(on_error))], .Fn(status_500), [.Fn(outer_handles)]) == "500 plain h0 | "
+}
+
+test "the first send wins over a second send" {
+    let hooks: Vec<Hook> = [.OnError(.Fn(on_error)), .OnResponse(.Fn(on_response))]
+    assert run_case(hooks, .Fn(sends_twice), [.Fn(outer_handles)]) == "200 first h0 | onResponse:FST_ERR_REP_ALREADY_SENT"
+}
+
+test "an error after a send keeps the response and is recorded" {
+    let hooks: Vec<Hook> = [.OnError(.Fn(on_error)), .OnResponse(.Fn(on_response))]
+    assert run_case(hooks, .Fn(sends_then_fails), [.Fn(outer_handles)]) == "200 first h0 | onResponse:LATE"
+}
+
+test "an error before a send is answered by the default handler from a fresh reply" {
+    assert run_case(all_hooks(), .Fn(fails), []) == "503 boom HANDLER+ser+send h0 | onRequest preParsing preValidation validation preHandler onError:HANDLER preSerialization onSend onResponse"
+}
+
+test "the innermost error handler answers first" {
+    assert run_case([.OnError(.Fn(on_error))], .Fn(fails), [.Fn(outer_handles), .Fn(inner_handles)]) == "503 inner h0 | onError:HANDLER inner:HANDLER"
+}
+
+test "a failing error handler passes its error outward from a fresh reply" {
+    assert run_case([.OnError(.Fn(on_error))], .Fn(fails), [.Fn(outer_handles), .Fn(inner_passes)]) == "200 outer h0 | onError:HANDLER inner:HANDLER outer:INNER"
+    assert run_case([], .Fn(fails), [.Fn(inner_passes)]) == "503 boom INNER h0 | inner:HANDLER"
+}
+
+test "a failing onSend is answered once without running onSend again" {
+    let hooks: Vec<Hook> = [.OnSend(.Fn(on_send_fails)), .OnError(.Fn(on_error)), .OnResponse(.Fn(on_response))]
+    assert run_case(hooks, .Fn(ok_handler), []) == "503 boom SEND h0 | handler onSend onError:SEND onResponse"
+}
+
+test "a failing preSerialization still sends its error through onSend" {
+    let hooks: Vec<Hook> = [.PreSerialization(.Fn(ser_fails)), .OnSend(.Fn(on_send)), .OnError(.Fn(on_error))]
+    assert run_case(hooks, .Fn(ok_handler), []) == "503 boom SER+send h0 | handler preSerialization onError:SER onSend"
+}
