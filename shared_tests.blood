@@ -1,0 +1,124 @@
+namespace blood_fastify
+
+priv struct Hits { pub count: std.sync.Atomic<u64>, pub label: str }
+priv struct Seen { pub ids: Map<u64, u64> }
+@derive(Copy)
+priv struct Local { n: u64 }
+
+priv fn hits_key() -> DecoratorKey<Hits> { decorator_key("test/hits") }
+priv fn seen_key() -> DecoratorKey<Seen> { decorator_key("test/seen") }
+priv fn local_key() -> DecoratorKey<Local> { decorator_key("test/local") }
+
+priv fn new_hits() -> Hits { Hits { count: std.sync.Atomic.new(0u64), label: "hits" } }
+
+/// Registers the same three decorations wherever it runs, as a plugin would.
+priv fn register_all(mut d: Decorations, inits: std.sync.Atomic<u64>) -> bool {
+    let a = put_shared(mut d, hits_key()) { =>
+        let _ = inits.fetch_add(1u64, .Relaxed)
+        new_hits()
+    }
+    let b = put_locked(mut d, seen_key()) { =>
+        let _ = inits.fetch_add(1u64, .Relaxed)
+        Seen { ids: Map.new() }
+    }
+    let c = put_worker(mut d.server, mut d.owned, local_key(), Local { n: 0 })
+    a.is_ok() && b.is_ok() && c.is_ok()
+}
+
+priv fn hit(server: Server) -> u64 {
+    let result: Result<u64, FastifyError> = server.with_shared(hits_key()) { h => h.count.fetch_add(1u64, .Relaxed) }
+    if result.is_ok() { 1 } else { 0 }
+}
+
+priv fn remember(server: Server, id: u64) -> u64 {
+    let result: Result<u64, FastifyError> = server.with_locked(seen_key()) { s =>
+        s.ids.insert(id, 1)
+        1
+    }
+    result.ok().unwrap_or(0)
+}
+
+test "shared and locked values are created once and seen by every worker" {
+    provide { std.tasks.PoolTasks } {
+        let inits = std.sync.Atomic.new(0u64)
+        let primary = decorations_primary()
+        assert register_all(mut primary, inits)
+        let view = shared_view(primary)
+        let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let results = std.tasks.par_map(workers) { w =>
+            let mine = decorations_worker(view)
+            let done: u64 = if register_all(mut mine, inits) { 0 } else { 10000000 }
+            for i in 0..100000 {
+                done += hit(mine.server)
+                let _ = mine.server.with_mut(local_key()) { l => l.n += 1 }
+                if i < 20000 {
+                    done += remember(mine.server, w * 1000000 + i)
+                }
+            }
+            let local: Result<u64, FastifyError> = mine.server.with(local_key()) { l => l.n }
+            decorations_release(move mine)
+            if local.ok() == .Some(100000) { done } else { 0 }
+        }
+        for done in results {
+            assert done == 120000
+        }
+        assert inits.load(.Relaxed) == 2
+        let hits: Result<u64, FastifyError> = primary.server.with_shared(hits_key()) { h => h.count.load(.Relaxed) }
+        assert hits.ok() == .Some(800000)
+        let seen: Result<u64, FastifyError> = primary.server.with_locked(seen_key()) { s => s.ids.len() }
+        assert seen.ok() == .Some(160000)
+        decorations_release(move primary)
+    }
+}
+
+test "owned values can be returned from shared callbacks" {
+    let d = decorations_primary()
+    assert put_shared(mut d, hits_key()) { => new_hits() }.is_ok()
+    let label: Result<str, FastifyError> = d.server.with_shared(hits_key()) { h => h.label.clone() }
+    assert label.ok() == .Some("hits")
+    decorations_release(move d)
+}
+
+test "each accessor refuses the other kinds" {
+    let d = decorations_primary()
+    assert register_all(mut d, std.sync.Atomic.new(0u64))
+    let shared_as_worker: Result<u64, FastifyError> = d.server.with(hits_key()) { h => h.count.load(.Relaxed) }
+    let locked_as_shared: Result<u64, FastifyError> = d.server.with_shared(local_key()) { l => l.n }
+    let worker_as_locked: Result<u64, FastifyError> = d.server.with_locked(local_key()) { l => l.n }
+    assert code_of(shared_as_worker) == "FST_ERR_DEC_KIND"
+    assert code_of(locked_as_shared) == "FST_ERR_DEC_KIND"
+    assert code_of(worker_as_locked) == "FST_ERR_DEC_KIND"
+    decorations_release(move d)
+}
+
+test "a worker cannot create a shared value the primary did not" {
+    let primary = decorations_primary()
+    let mine = decorations_worker(shared_view(primary))
+    let result = put_shared(mut mine, hits_key()) { => new_hits() }
+    assert code_of(result) == "FST_ERR_DEC_SHARED_MISMATCH"
+    decorations_release(move mine)
+    decorations_release(move primary)
+}
+
+test "shared names are unique even where they are not visible" {
+    let d = decorations_primary()
+    assert put_shared(mut d, hits_key()) { => new_hits() }.is_ok()
+    // A sibling scope does not see the first one, but workers look names up app-wide.
+    d.server = server_new()
+    let again = put_shared(mut d, hits_key()) { => new_hits() }
+    assert code_of(again) == "FST_ERR_DEC_ALREADY_PRESENT"
+    decorations_release(move d)
+}
+
+priv fn nested_shared_code(server: Server) -> str {
+    let nested: Result<u64, FastifyError> = server.with_shared(hits_key()) { _ => hit(server) }
+    if nested.ok() == .Some(0) { "refused" } else { "allowed" }
+}
+
+test "a shared key cannot be borrowed inside its own callback" {
+    let d = decorations_primary()
+    assert put_shared(mut d, hits_key()) { => new_hits() }.is_ok()
+    assert nested_shared_code(d.server) == "refused"
+    assert hit(d.server) == 1
+    decorations_release(move d)
+}

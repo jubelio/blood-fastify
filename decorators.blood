@@ -10,9 +10,18 @@ pub fn decorator_key<T>(name: str) -> DecoratorKey<T> {
     DecoratorKey { name: name.clone() }
 }
 
+/// How a decoration is stored, which decides how it can be read.
+@derive(Copy, Eq)
+priv enum DecoratorKind {
+    Worker
+    Shared
+    Locked
+}
+
 priv struct DecoratorEntry {
     name: str
     raw: u64
+    kind: DecoratorKind
 }
 
 /// The decorations visible to a scope or request. Holds handles, never ownership.
@@ -30,8 +39,8 @@ priv fn server_new() -> Server {
     Server { entries: [] }
 }
 
-priv fn Server.find(server: Server, name: str) -> Option<DecoratorEntry> {
-    for entry in server.entries {
+priv fn find_entry(entries: Vec<DecoratorEntry>, name: str) -> Option<DecoratorEntry> {
+    for entry in entries {
         if entry.name == name {
             return .Some(entry.clone())
         }
@@ -39,44 +48,54 @@ priv fn Server.find(server: Server, name: str) -> Option<DecoratorEntry> {
     .None
 }
 
+/// The box holding `name`, if it is visible and stored as `kind`.
+priv fn lookup(server: Server, name: str, kind: DecoratorKind) -> Result<u64, FastifyError> {
+    let .Some(entry) = find_entry(server.entries, name) else {
+        return .Err(fastify_error(500, "FST_ERR_DEC_MISSING", "decoration '$name' is not registered"))
+    }
+    if entry.kind != kind {
+        let accessor = match entry.kind {
+            .Worker => "with or with_mut"
+            .Shared => "with_shared"
+            .Locked => "with_locked"
+        }
+        return .Err(fastify_error(500, "FST_ERR_DEC_KIND", "read decoration '$name' using $accessor"))
+    }
+    .Ok(entry.raw)
+}
+
 /// Whether a decoration with this key's name is visible. Does not check its type.
 pub fn Server.has<T>(server: Server, key: DecoratorKey<T>) -> bool {
-    server.find(key.name).is_some()
+    find_entry(server.entries, key.name).is_some()
 }
 
 /// Read a per-worker decoration in place.
 pub fn Server.with<T: std.Storable, R>(server: Server, key: DecoratorKey<T>, f: |T| -> R from { f }) -> Result<R, FastifyError> {
-    let .Some(entry) = server.find(key.name) else {
-        return .Err(missing_error(key.name))
-    }
-    let result = std.hot.try_with_box<T, R>(entry.raw, f)
+    let raw = lookup(server, key.name, .Worker)?
+    let result = std.hot.try_with_box<T, R>(raw, f)
     match move result {
         .Some(value) => .Ok(value)
-        .None => .Err(borrow_error<T>(entry.raw, key.name))
+        .None => .Err(borrow_error<T>(raw, key.name))
     }
 }
 
 /// Change a per-worker decoration in place.
 pub fn Server.with_mut<T: std.Storable, R>(server: Server, key: DecoratorKey<T>, f: |mut T| -> R from { f }) -> Result<R, FastifyError> {
-    let .Some(entry) = server.find(key.name) else {
-        return .Err(missing_error(key.name))
-    }
-    let result = std.hot.try_with_box_mut<T, R>(entry.raw, f)
+    let raw = lookup(server, key.name, .Worker)?
+    let result = std.hot.try_with_box_mut<T, R>(raw, f)
     match move result {
         .Some(value) => .Ok(value)
-        .None => .Err(borrow_error<T>(entry.raw, key.name))
+        .None => .Err(borrow_error<T>(raw, key.name))
     }
 }
 
 /// Copy a per-worker decoration out. Prefer `with` for anything large.
 pub fn Server.require<T: std.Storable + std.Clone>(server: Server, key: DecoratorKey<T>) -> Result<T, FastifyError> {
-    let .Some(entry) = server.find(key.name) else {
-        return .Err(missing_error(key.name))
-    }
-    match std.hot.try_box_claim<T>(entry.raw) {
+    let raw = lookup(server, key.name, .Worker)?
+    match std.hot.try_box_claim<T>(raw) {
         .Claimed(value) => {
             let copy = value.clone()
-            std.hot.box_put<T>(entry.raw, move value)
+            std.hot.box_put<T>(raw, move value)
             .Ok(move copy)
         }
         .Busy => .Err(busy_error(key.name))
@@ -84,8 +103,32 @@ pub fn Server.require<T: std.Storable + std.Clone>(server: Server, key: Decorato
     }
 }
 
-priv fn missing_error(name: str) -> FastifyError {
-    fastify_error(500, "FST_ERR_DEC_MISSING", "decoration '$name' is not registered")
+/// Read a decoration made with `decorateShared`. Other workers may be reading it too.
+pub fn Server.with_shared<T: std.Storable + std.Portable + std.Shareable, R>(server: Server, key: DecoratorKey<T>, f: |T| -> R from { f }) -> Result<R, FastifyError> {
+    let raw = lookup(server, key.name, .Shared)?
+    match std.hot.try_box_claim<std.sync.Shared<T>>(raw) {
+        .Claimed(handle) => {
+            let result = handle.with(f)
+            std.hot.box_put<std.sync.Shared<T>>(raw, move handle)
+            .Ok(move result)
+        }
+        .Busy => .Err(busy_error(key.name))
+        .Invalid => .Err(type_error(key.name))
+    }
+}
+
+/// Change a decoration made with `decorateLocked`. Other workers wait while `f` runs.
+pub fn Server.with_locked<T: std.Storable + std.Portable, R>(server: Server, key: DecoratorKey<T>, f: |mut T| -> R from { f }) -> Result<R, FastifyError> {
+    let raw = lookup(server, key.name, .Locked)?
+    match std.hot.try_box_claim<std.sync.Shared<std.sync.Mutex<T>>>(raw) {
+        .Claimed(handle) => {
+            let result = std.sync.Shared.with_mutex(handle, f)
+            std.hot.box_put<std.sync.Shared<std.sync.Mutex<T>>>(raw, move handle)
+            .Ok(move result)
+        }
+        .Busy => .Err(busy_error(key.name))
+        .Invalid => .Err(type_error(key.name))
+    }
 }
 
 /// Explain why a box could not be borrowed.
@@ -118,7 +161,7 @@ priv fn name_error(server: Server, name: str) -> Option<FastifyError> {
     if !valid_name(name) {
         return .Some(fastify_error(500, "FST_ERR_DEC_INVALID_NAME", "decoration name '$name' must look like 'package/name'"))
     }
-    if server.find(name).is_some() {
+    if find_entry(server.entries, name).is_some() {
         return .Some(fastify_error(500, "FST_ERR_DEC_ALREADY_PRESENT", "decoration '$name' is already registered"))
     }
     .None
@@ -131,7 +174,7 @@ priv fn put_worker<T: std.Storable>(mut server: Server, mut owned: Vec<OwnedDeco
     }
     match std.hot.try_box_new<T>(move value) {
         .Ok(raw) => {
-            server.entries.push(DecoratorEntry { name: key.name.clone(), raw: raw })
+            server.entries.push(DecoratorEntry { name: key.name.clone(), raw: raw, kind: .Worker })
             owned.push_linear(OwnedDecorator { raw: raw, drop_fn: { r => std.hot.box_drop<T>(r) } })
             .Ok(())
         }
@@ -151,4 +194,124 @@ priv fn release_decorator(move decorator: OwnedDecorator) {
 /// Release every box in `owned`.
 priv fn release_all(move owned: Vec<OwnedDecorator>) {
     owned.drain_with { move decorator => release_decorator(move decorator) }
+}
+
+/// The primary's process-wide values, as plain data that workers may capture.
+priv struct SharedView {
+    entries: Vec<DecoratorEntry>
+}
+
+/// A scope's decorations: what it sees, what it owns, and the app-wide shared values.
+priv linear struct Decorations {
+    server: Server
+    owned: Vec<OwnedDecorator>
+    /// Cross-thread boxes, one per shared or locked name in the whole app.
+    masters: Vec<DecoratorEntry>
+    /// Workers copy handles from `masters`; only the primary adds to it.
+    primary: bool
+}
+
+priv fn decorations_primary() -> Decorations {
+    Decorations { server: server_new(), owned: Vec.new_linear<OwnedDecorator>(), masters: [], primary: true }
+}
+
+priv fn decorations_worker(view: SharedView) -> Decorations {
+    Decorations { server: server_new(), owned: Vec.new_linear<OwnedDecorator>(), masters: view.entries.clone(), primary: false }
+}
+
+priv fn shared_view(decorations: Decorations) -> SharedView {
+    SharedView { entries: decorations.masters.clone() }
+}
+
+priv fn decorations_release(move decorations: Decorations) {
+    let Decorations { owned, .. } = move decorations
+    release_all(move owned)
+}
+
+priv fn put_shared<T: std.Storable + std.Portable + std.Shareable>(mut decorations: Decorations, key: DecoratorKey<T>, init: () -> T) -> Result<(), FastifyError> {
+    put_handle<std.sync.Shared<T>>(
+        mut decorations,
+        key.name,
+        .Shared,
+        { => std.sync.Shared.new<T>(init()) },
+        { handle => handle.share() },
+        { move handle => std.sync.Shared.release(move handle) },
+        { raw => std.sync.Shared.release(std.hot.box_into_inner<std.sync.Shared<T>>(raw)) },
+    )
+}
+
+priv fn put_locked<T: std.Storable + std.Portable>(mut decorations: Decorations, key: DecoratorKey<T>, init: () -> T) -> Result<(), FastifyError> {
+    put_handle<std.sync.Shared<std.sync.Mutex<T>>>(
+        mut decorations,
+        key.name,
+        .Locked,
+        { => std.sync.Shared.new_mutex<T>(init()) },
+        { handle => handle.share() },
+        { move handle => std.sync.Shared.release_mutex(move handle) },
+        { raw => std.sync.Shared.release_mutex(std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<T>>>(raw)) },
+    )
+}
+
+/// Give this app its own copy of a process-wide handle. The primary creates the
+/// value first; `init` never runs in a worker. `free` consumes a boxed handle.
+priv fn put_handle<H: std.Storable + std.Portable + ?Discard>(
+    mut decorations: Decorations,
+    name: str,
+    kind: DecoratorKind,
+    init: () -> H,
+    share: |H| -> H from {},
+    discard: |move H| -> (),
+    free: fn(u64) -> ()
+) -> Result<(), FastifyError> {
+    if name_error(decorations.server, name) is .Some(error) {
+        return .Err(error)
+    }
+    if decorations.primary {
+        if find_entry(decorations.masters, name).is_some() {
+            return .Err(fastify_error(500, "FST_ERR_DEC_ALREADY_PRESENT", "shared decoration '$name' is already registered in another scope"))
+        }
+        match std.hot.try_box_new_shared<H>(init()) {
+            .Ok(raw) => {
+                decorations.masters.push(DecoratorEntry { name: name.clone(), raw: raw, kind: kind })
+                decorations.owned.push_linear(OwnedDecorator { raw: raw, drop_fn: free })
+            }
+            .Err(handle) => {
+                discard(move handle)
+                return .Err(box_error(name))
+            }
+        }
+    }
+    let .Some(master) = find_entry(decorations.masters, name) else {
+        return .Err(fastify_error(500, "FST_ERR_DEC_SHARED_MISMATCH", "shared decoration '$name' was not registered by the primary build"))
+    }
+    let .Some(handle) = copy_handle<H>(master.raw, share) else {
+        return .Err(type_error(name))
+    }
+    match std.hot.try_box_new<H>(move handle) {
+        .Ok(raw) => {
+            decorations.server.entries.push(DecoratorEntry { name: name.clone(), raw: raw, kind: kind })
+            decorations.owned.push_linear(OwnedDecorator { raw: raw, drop_fn: free })
+            .Ok(())
+        }
+        .Err(unstored) => {
+            discard(move unstored)
+            .Err(box_error(name))
+        }
+    }
+}
+
+/// Copy a handle out of a cross-thread box. It is contended only while workers build.
+priv fn copy_handle<H: std.Storable + std.Portable + ?Discard>(raw: u64, share: |H| -> H from {}) -> Option<H> {
+    while true {
+        match std.hot.try_box_claim<H>(raw) {
+            .Claimed(master) => {
+                let copy = share(master)
+                std.hot.box_put<H>(raw, move master)
+                return .Some(move copy)
+            }
+            .Busy => {}
+            .Invalid => { return .None }
+        }
+    }
+    .None
 }
