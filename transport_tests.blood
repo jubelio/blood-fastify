@@ -110,7 +110,7 @@ test "unmatched paths and methods use the not-found lifecycle" {
         for method in ["GET", "OPTIONS"] {
             let reply = dispatch_loopback(app, InjectOptions.new(method, "/echo"))
             assert reply.status == 404
-            assert reply.body == std.bytes.of_str("not found+scope")
+            assert reply.body == std.bytes.of_str("{\"message\":\"Route $method:/echo not found\",\"error\":\"Not Found\",\"statusCode\":404}+scope")
         }
         assert Fastify.close(move app).is_ok()
     }

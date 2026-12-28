@@ -15,6 +15,11 @@ priv fn payload_plus(payload: Vec<u8>, suffix: str) -> Vec<u8> {
 
 priv fn boom(code: str) -> FastifyError { fastify_error(503, code, "boom $code") }
 
+/// The default reply body for `boom(code)`.
+priv fn boom_body(code: str) -> str {
+    "{\"statusCode\":503,\"code\":\"$code\",\"error\":\"Service Unavailable\",\"message\":\"boom $code\"}"
+}
+
 priv fn on_request(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "onRequest")
     .Ok(()) }
 priv fn pre_parsing(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { mark(q, "preParsing")
@@ -126,7 +131,7 @@ test "an error after a send keeps the response and is recorded" {
 }
 
 test "an error before a send is answered by the default handler from a fresh reply" {
-    assert run_case(all_hooks(), .Fn(fails), []) == "503 boom HANDLER+ser+send h0 | onRequest preParsing preValidation validation preHandler onError:HANDLER preSerialization onSend onResponse"
+    assert run_case(all_hooks(), .Fn(fails), []) == "503 ${boom_body("HANDLER")}+ser+send h0 | onRequest preParsing preValidation validation preHandler onError:HANDLER preSerialization onSend onResponse"
 }
 
 test "the innermost error handler answers first" {
@@ -135,15 +140,15 @@ test "the innermost error handler answers first" {
 
 test "a failing error handler passes its error outward from a fresh reply" {
     assert run_case([.OnError(.Fn(on_error))], .Fn(fails), [.Fn(outer_handles), .Fn(inner_passes)]) == "200 outer h0 | onError:HANDLER inner:HANDLER outer:INNER"
-    assert run_case([], .Fn(fails), [.Fn(inner_passes)]) == "503 boom INNER h0 | inner:HANDLER"
+    assert run_case([], .Fn(fails), [.Fn(inner_passes)]) == "503 ${boom_body("INNER")} h0 | inner:HANDLER"
 }
 
 test "a failing onSend is answered once without running onSend again" {
     let hooks: Vec<Hook> = [.OnSend(.Fn(on_send_fails)), .OnError(.Fn(on_error)), .OnResponse(.Fn(on_response))]
-    assert run_case(hooks, .Fn(ok_handler), []) == "503 boom SEND h0 | handler onSend onError:SEND onResponse"
+    assert run_case(hooks, .Fn(ok_handler), []) == "503 ${boom_body("SEND")} h0 | handler onSend onError:SEND onResponse"
 }
 
 test "a failing preSerialization still sends its error through onSend" {
     let hooks: Vec<Hook> = [.PreSerialization(.Fn(ser_fails)), .OnSend(.Fn(on_send)), .OnError(.Fn(on_error))]
-    assert run_case(hooks, .Fn(ok_handler), []) == "503 boom SER+send h0 | handler preSerialization onError:SER onSend"
+    assert run_case(hooks, .Fn(ok_handler), []) == "503 ${boom_body("SER")}+send h0 | handler preSerialization onError:SER onSend"
 }

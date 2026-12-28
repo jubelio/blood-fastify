@@ -36,7 +36,7 @@ test "fastify static route" {
         let app = fastify()
         assert app.get("/", .Fn(hello)).is_ok()
         assert body_of(app, "GET", "/") == "200 hello world"
-        assert body_of(app, "GET", "/missing") == "404 not found"
+        assert body_of(app, "GET", "/missing") == no_route("GET", "/missing")
         assert Fastify.close(move app).is_ok()
     }
 }
@@ -47,7 +47,7 @@ test "fastify path parameter route" {
         let app = fastify()
         assert app.get("/artists/{artistId}", .Fn(hello)).is_ok()
         assert body_of(app, "GET", "/artists/42") == "200 hello world"
-        assert body_of(app, "GET", "/books/42") == "404 not found"
+        assert body_of(app, "GET", "/books/42") == no_route("GET", "/books/42")
         assert Fastify.close(move app).is_ok()
     }
 }
@@ -91,7 +91,7 @@ test "fastify nested prefixes" {
         let app = fastify()
         assert app.register(outer_plugin, Prefix { version: 1 }).is_ok()
         assert body_of(app, "GET", "/v1/v2/first") == "200 hello world"
-        assert body_of(app, "GET", "/first") == "404 not found"
+        assert body_of(app, "GET", "/first") == no_route("GET", "/first")
         assert Fastify.close(move app).is_ok()
     }
 }

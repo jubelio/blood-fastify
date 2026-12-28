@@ -136,7 +136,7 @@ priv fn answer_error(hooks: Vec<Hook>, error_handlers: Vec<ErrorTarget>, error: 
     }
     let reply = Reply.new()
     reply.status = if final_status(current.status) { current.status } else { 500 }
-    let _ = reply.send_text(current.message)
+    let _ = reply.send(ErrorBody { statusCode: reply.status, code: current.code, error: http.reason(reply.status), message: current.message })
     reply
 }
 

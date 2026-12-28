@@ -24,6 +24,10 @@ priv fn bad_error_handler(e: FastifyError, mut q: Request, mut r: Reply) -> Resu
     r.header("connection", "close")
     r.send_text("bad ${e.code}")
 }
+/// What `body_of` returns when a reply cannot be sent and no handler answers.
+priv fn unsendable_body(message: str) -> str {
+    "500 {\"statusCode\":500,\"code\":\"FST_ERR_REP_INVALID\",\"error\":\"Internal Server Error\",\"message\":\"$message\"}"
+}
 priv fn types_of(reply: Reply) -> str {
     let found: Vec<str> = []
     for h in reply.headers {
@@ -44,14 +48,14 @@ test "status and headers are fixed by the first send" {
     }
 }
 
-test "text replies have a text content type unless one is set" {
+test "replies have the content type of their body unless one is set" {
     provide { Handlers.Empty } {
         let app = transport_app()
         assert app.get("/page", .Fn(sends_page)).is_ok()
         assert app.get("/fails", .Fn(fails)).is_ok()
         assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/query"))) == "text/plain; charset=utf-8"
-        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/none"))) == "text/plain; charset=utf-8"
-        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/fails"))) == "text/plain; charset=utf-8"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/none"))) == "application/json; charset=utf-8"
+        assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/fails"))) == "application/json; charset=utf-8"
         assert types_of(dispatch_loopback(app, InjectOptions.new("GET", "/page"))) == "text/html"
         assert types_of(dispatch_loopback(app, InjectOptions.new("POST", "/echo"))) == "application/octet-stream"
         assert Fastify.close(move app).is_ok()
@@ -63,15 +67,15 @@ test "a reply that cannot be sent is an error everyone sees" {
         let app = fastify()
         assert app.get("/length", .Fn(sets_length)).is_ok()
         assert app.get("/status/{code}", .Fn(sends_status)).is_ok()
-        assert body_of(app, "GET", "/length") == "500 the reply cannot carry header 'content-length'"
+        assert body_of(app, "GET", "/length") == unsendable_body("the reply cannot carry header 'content-length'")
         for code in ["0", "100", "101", "199", "600", "65535"] {
-            assert body_of(app, "GET", "/status/$code") == "500 $code is not a final HTTP status"
+            assert body_of(app, "GET", "/status/$code") == unsendable_body("$code is not a final HTTP status")
         }
         assert body_of(app, "GET", "/status/599") == "599 body"
         // An error handler with the same fault falls through to the default.
         app.setErrorHandler(.Fn(bad_error_handler))
         assert app.get("/again", .Fn(sets_length)).is_ok()
-        assert body_of(app, "GET", "/again") == "500 the reply cannot carry header 'connection'"
+        assert body_of(app, "GET", "/again") == unsendable_body("the reply cannot carry header 'connection'")
         assert Fastify.close(move app).is_ok()
     }
 }

@@ -31,7 +31,7 @@ test "a service handler runs against a fake" {
         assert app.post("/invite/{to}", .Service("examples/invite")).is_ok()
         assert app.ready().is_ok()
         assert text_of(app, "POST", "/invite/ada@example.com") == "200 invited"
-        assert text_of(app, "POST", "/invite/ada") == "422 bad address ada"
+        assert text_of(app, "POST", "/invite/ada") == "422 {\"statusCode\":422,\"code\":\"MAIL_ADDRESS\",\"error\":\"Unprocessable Content\",\"message\":\"bad address ada\"}"
         assert blood_fastify.Fastify.close(move app).is_ok()
     }
 }

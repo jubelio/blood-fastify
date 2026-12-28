@@ -12,6 +12,24 @@ pub fn fastify_error(status: u16, code: str, message: str) -> FastifyError {
     FastifyError { status: status, code: code.clone(), message: message.clone() }
 }
 
+/// The JSON of a default error reply, with Fastify's keys in Fastify's order.
+@derive(std.Json)
+priv struct ErrorBody {
+    pub statusCode: u16
+    pub code: str
+    /// The standard text for the status.
+    pub error: str
+    pub message: str
+}
+
+/// The JSON of the default not-found reply. Fastify's has no code and another order.
+@derive(std.Json)
+priv struct NotFoundBody {
+    pub message: str
+    pub error: str
+    pub statusCode: u16
+}
+
 pub struct Header {
     pub name: str
     pub value: str
