@@ -39,8 +39,8 @@ containers behind.
 
 - **Servers:** Fastify keeps the response schemas from `fastify/benchmarks`. Its
   slow handler awaits; Blood's blocks its worker, as handlers do today.
-- **Load:** `autocannon` with several workers and 100 connections. Each case gets
-  a warm-up and three measured rounds, alternating between servers.
+- **Load:** `autocannon` with several workers and 100 connections, or 20 for
+  the slow case. Each case gets a warm-up and three measured rounds, alternating between servers.
 
 ## Constraints
 
@@ -54,6 +54,7 @@ containers behind.
   and the downloaded toolchain is checked against its published SHA-256.
 - Only one server runs at a time.
 - Servers and load generator use separate physical cores, including SMT siblings.
+  They are pinned with `taskset`, because some runtimes ignore Docker's `cpuset`.
 - The load container shares the server's network namespace, so traffic stays on
   loopback. No host ports are published and no volumes are used.
 - Containers and the network are removed on success, failure, and Ctrl-C. Images

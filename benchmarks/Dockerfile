@@ -48,3 +48,9 @@ COPY benchmarks/fastify_server/ ./
 USER node
 CMD ["node", "server.js"]
 
+FROM node:26.12.1-trixie-slim AS load
+WORKDIR /app
+COPY benchmarks/load/package.json benchmarks/load/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY benchmarks/load/ ./
+USER node
