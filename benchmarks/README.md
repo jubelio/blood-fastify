@@ -32,9 +32,9 @@ The last case counts only the fast requests, without pipelining. It is measured 
 at least 10 s, also with `--quick`.
 
 By default, a blood-fastify worker serves one request at a time, while Fastify
-serves others as it waits. Fastify wins the last two cases by a wide margin. If
-your handlers wait on a database or another service, they are closer to your app
-than the others are. The number of the last case can also differ a lot between
+serves others as it waits. Fastify wins the slow case by a wide margin. If your
+handlers wait on a database or another service, the last two cases are closer to
+your app than the others are. The number of the last case can differ a lot between
 runs, likely because of which workers the slow connections reach: a worker that got
 none would stay fast.
 

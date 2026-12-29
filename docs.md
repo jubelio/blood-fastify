@@ -8,7 +8,7 @@ tested file, except signature lists and examples marked wrong.
 - [Lifecycle](#lifecycle)
 - [Scoping](#scoping)
 - [Building a plugin package](#building-a-plugin-package)
-- [Threading model](#threading-model)
+- [Threading model](#threading-model): [blocking threads](#blocking-threads)
 - [Contract for external developers](#contract-for-external-developers):
   [conventions](#conventions), [limitations](#limitations),
   [measured guidance](#measured-guidance), [not yet proven](#not-yet-proven)
@@ -74,7 +74,8 @@ To decide yourself when the server stops, call `listen(options, stop)` and set
 `stop` to true. `serve` is `listen` plus the signal handling.
 
 It is `blood_fastify.serve(options)`, not a method on an app: an app belongs to one
-thread, so each worker builds its own from the `Application` layer.
+thread, so each worker, or [blocking thread](#blocking-threads), builds its own
+from the `Application` layer.
 
 ## Public API
 
@@ -257,7 +258,7 @@ priv fn count_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastify
 
 | Register with | Copies | Read with | Use for |
 |---|---|---|---|
-| `decorate` | one per worker | `with`, `with_mut`, `require` | buffers, local counters, plain settings |
+| `decorate` | one per worker or [blocking thread](#blocking-threads) | `with`, `with_mut`, `require` | buffers, local counters, plain settings |
 | `decorateShared` | one per process | `with_shared` | configuration, atomics |
 | `decorateLocked` | one per process, in a mutex | `with_locked` | shared state that must change and cannot use atomics |
 
@@ -606,13 +607,14 @@ registering: `app.registerInline({ a, o => pg.plugin(mut a, o) }, options)`.
 
 A connection pool belongs in the plugin's service layer, not in a decoration. The
 compiler refuses to store a `pkg/pg` connection, or a pool of them, in any
-decoration. One layer serves all workers, so the pool is shared.
+decoration. One layer serves all threads, so the pool is shared.
 
 - **Hold the connections in a `std.sync.Channel`.** Take one with `recv_timeout`,
   send it back after the query, and answer 503 when the wait runs out. Close them
   all in a layer `defer`.
-- **Size it to the number of workers at most.** A worker runs one handler at a
-  time, so with one connection per handler, extra connections are never used.
+- **Size it to `blocking` at most, or to `workers` when `blocking` is 0.** Each of
+  those threads runs one handler at a time, so with one connection per handler,
+  extra connections are never used.
 - **Replace broken connections.** `check_idle` before use catches those that
   closed while idle. A query can still fail if its connection drops during it.
 - **Limit every wait.** `statement_timeout` stops slow queries. It cannot help
@@ -633,14 +635,15 @@ SIGTERM:
 2. Start the workers, one per CPU by default. Asking for more than the CPU count
    works, up to about 250; beyond the thread limit `listen` returns an error. Each builds **its own app** from the
    same `build`, reusing the primary's shared values, and serves connections.
+   With [`blocking`](#blocking-threads), the blocking threads build the apps instead.
 3. Run until `stop` is true. If a worker fails, the others stop too and `listen`
    returns the first error.
 4. Each worker finishes its open connections, runs its `OnClose` hooks, and closes
-   its app.
-5. After every worker has finished, the primary runs its `OnClose` hooks, then the
-   `OnSharedClose` hooks, and releases the shared values.
+   its app. With `blocking`, each blocking thread does the last two.
+5. After every worker and blocking thread has finished, the primary runs its
+   `OnClose` hooks, then the `OnSharedClose` hooks, and releases the shared values.
 
-| Runs once per process | Runs once per worker, plus once for the primary |
+| Runs once per process | Runs once per worker or blocking thread, plus once for the primary |
 |---|---|
 | shared and locked initializers | `Application.build` and every plugin function |
 | `OnSharedClose` hooks | `OnClose` hooks |
@@ -652,6 +655,45 @@ With one worker, `listen` takes the port exclusively. With several, they share i
 through `SO_REUSEPORT`, so a second server started by the same user on that port
 is not reported as an error.
 
+### Blocking threads
+
+With `ListenOptions.blocking` above 0, as in
+`ListenOptions { port: 3000u16, workers: 4, blocking: 64 }`, workers only handle
+connections, and that many separate threads run the requests: routing, hooks,
+handlers, and error replies.
+
+**When to turn it on:** when handlers wait, on a query or an API call. Every
+request then runs on a blocking thread, not only slow ones, so fast routes get
+slower, while handlers that wait get much faster. [The
+benchmarks](benchmarks/README.md) measure both.
+
+**What size:** about the number of requests you expect to be waiting at the same
+time, and no more than the database or service behind them accepts. Each thread
+builds its own app and reserves a thread from the thread limit. Slow requests can
+still fill all of them, and fast ones then wait.
+
+What changes:
+
+- **Apps.** Each blocking thread builds its own app, and workers build none. So
+  where this guide, or a comment in its snippets, says "per worker" about apps,
+  values, or hooks, read "per blocking thread".
+- **Queue.** When every blocking thread is busy, requests wait in arrival order.
+  Each worker accepts up to 1,024 unfinished requests, running or queued. Beyond
+  that a client gets a 503 with `Retry-After: 1`, and no hooks run.
+- **Clients that leave.** A queued request still runs, and its reply is dropped. A
+  handler that writes data must not assume that the client is still there.
+- **Startup.** The port opens only once every blocking thread has built its app. If
+  a build fails, the port never opens and `listen` returns the app's error.
+  `listen` checks the total number of threads, not how many are free. If your
+  program keeps many threads busy, startup can wait, with the port closed and no
+  message, until threads free up or `stop` is set.
+- **Shutdown.** After `stop`, running and queued requests get `drain_ms`. Then
+  connections drop and queued requests are cancelled without running. `listen`
+  still waits for handlers that are running.
+- **Replies** are those of `blocking: 0`, except for some
+  [paths](#limitations), the position of `Content-Type` among the headers, and the
+  `Allow` header of `OPTIONS *`.
+
 ## Contract for external developers
 
 These conventions and limitations are part of the public interface.
@@ -661,7 +703,8 @@ These conventions and limitations are part of the public interface.
 **1. Data is a decoration, I/O is a service.** See the `keys` and `service` steps
 in [Building a plugin package](#building-a-plugin-package).
 
-**2. Expect your plugin function to run once per worker, plus once at startup.**
+**2. Expect your plugin function to run once per worker or blocking thread, plus
+once at startup.**
 Register the same things every time. Do not base registration on time,
 randomness, or a counter.
 
@@ -673,7 +716,7 @@ if std.sys.Clock.now() % 2 == 0 {
 ```
 
 **3. Put one-time work inside `decorateShared` or `decorateLocked`.** Code
-elsewhere in the plugin repeats for every worker.
+elsewhere in the plugin repeats for every worker or blocking thread.
 
 <!-- source: none (wrong: reads the file once per worker, plus once) -->
 ```blood
@@ -726,8 +769,8 @@ pub fn recent_key() -> blood_fastify.DecoratorKey<Recent> { blood_fastify.decora
 `pg/health`. Decoration names without a prefix are refused.
 
 **7. Declare services `pub shareable service`**, with owned results marked
-`from {}`. Workers cannot reach a service that is not shareable. Ship a live and a
-fake layer.
+`from {}`. Workers and blocking threads cannot reach a service that is not
+shareable. Ship a live and a fake layer.
 
 <!-- source: examples/services/main.blood#services -->
 ```blood
@@ -816,12 +859,12 @@ priv fn report_visits(mut app: blood_fastify.Fastify) -> Result<(), blood_fastif
 
 | Limitation | What to do |
 |---|---|
-| Handlers are synchronous. A slow one blocks every other connection on its worker. | Keep handlers short and set timeouts on I/O. Raising `workers` makes this rarer but does not remove it: connections can still land on a busy worker. |
-| `pkg/pg` has no timeout for a query once connected. A frozen database holds the worker until it answers. | Set `statement_timeout` for slow queries, and add a read deadline for a server that stops answering. See [Connection pools](#connection-pools). |
+| Handlers are synchronous. By default a slow one blocks every other connection on its worker. | Keep handlers short and set timeouts on I/O. For handlers that wait, set [`blocking`](#blocking-threads). Raising `workers` only makes this rarer: connections can still land on a busy worker. |
+| `pkg/pg` has no timeout for a query once connected. A frozen database holds the worker or blocking thread until it answers. | Set `statement_timeout` for slow queries, and add a read deadline for a server that stops answering. See [Connection pools](#connection-pools). |
 | A trap in a handler, such as an out-of-range index, ends the whole process with status 101. | Use operations that return errors for request data, and run the server under a supervisor that restarts it. |
 | Shared values must be `Portable` and `Shareable`; locked values must be `Portable`. | The compiler checks this. Use atomics or `decorateLocked` for changing state. |
 | A mutex used by every request gets slower as threads are added. | Use atomics, or per-worker values combined later. Never do I/O in `with_locked`. |
-| Per-worker values differ between workers. | Never use `decorate` for sessions, rate limits, or caches that must agree. |
+| Per-worker values differ between workers, and between blocking threads. | Never use `decorate` for sessions, rate limits, or caches that must agree. |
 | A key cannot be borrowed again inside its own callback. | Copy out what you need first. |
 | Stored handlers cannot use services or capture variables. | Use `.Service("package/name")`. |
 | Decorations cannot contain functions. | Export a package function or a service. |
@@ -840,6 +883,7 @@ access logs written in `OnResponse` do not show them:
 | A path containing `%2F` gets 400. | Put such values in the query string. |
 | A target or header that is not UTF-8 gets 400. | Encode the value. |
 | An unknown method gets 501, and `OPTIONS *` gets 204. | Use the standard methods. |
+| With [`blocking`](#blocking-threads), a path with a segment that, once decoded, is `..`, ends in a dot or a space, or contains a control character or a backslash gets the standard JSON 404, even if a route matches. Examples are `/a/../b`, `/files/name.`, and `/search/a%20`. | Keep such values out of paths; put them in the query string. |
 
 A test for the missing-layer case:
 
@@ -902,9 +946,9 @@ their status below. Your own codes should use your package's prefix.
 | `FST_ERR_DEC_IN_USE` | the key was borrowed inside its own callback | copy out what you need first |
 | `FST_ERR_DEC_TYPE` | two packages use one name with different types, or the app is closed | use the owner's key function |
 | `FST_ERR_DEC_BOX` | the process ran out of boxes | use fewer, larger decorations |
-| `FST_ERR_DEC_SHARED_MISMATCH` | a worker registered a shared value that the primary did not | make registration the same every time |
+| `FST_ERR_DEC_SHARED_MISMATCH` | a worker or blocking thread registered a shared value that the primary did not | make registration the same every time |
 | `FST_ERR_HANDLER_MISSING` | no provided layer serves a `.Service` ID | provide the plugin's `Handlers` layer |
-| `FST_ERR_LISTEN` | the port is in use or not permitted, there are too many workers, or `serve` could not watch for signals | read the message |
+| `FST_ERR_LISTEN` | the port is in use or not permitted, there are too many workers and blocking threads, or `serve` could not watch for signals | read the message |
 
 ## Differences from Fastify
 
