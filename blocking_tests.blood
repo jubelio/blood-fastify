@@ -177,6 +177,8 @@ test "some paths do not reach the app with blocking threads" {
             assert plain[i].starts_with("HTTP/1.1 200 ")
             assert plain[i].contains("\r\n\r\nGET /items/")
         }
+        // No route matches this one, so the app answers 404 itself.
+        assert plain[2].starts_with("HTTP/1.1 404 ")
         for i in 0..targets.len() {
             assert blocking[i].starts_with("HTTP/1.1 404 ")
             assert blocking[i].ends_with("\r\n\r\n{\"message\":\"Route GET:${targets[i]} not found\",\"error\":\"Not Found\",\"statusCode\":404}")
@@ -535,6 +537,106 @@ test "stop during startup returns without opening the port" {
             }
             assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
+    }
+}
+
+/// Three builds pass through the gate. The last fails once another app has closed, which
+/// happens only after `listen` has given up. Closing any app fails too.
+priv layer LateFailure: Application needs { Gate, std.sys.Clock } {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> {
+        app.addHook(.OnClose(.Service("close/fails")))
+        if !app.decorations.primary && Gate.pass() == 2 {
+            let _ = wait_until { => Gate.finished() > 0 }
+            return .Err(boom("WORKER"))
+        }
+        .Ok(())
+    }
+}
+
+priv layer FailingClose: Handlers needs { Handlers, Gate } {
+    fn has(id: str) -> bool { id == "close/fails" || Handlers.has(id) }
+    fn close(id: str, server: Server) -> Result<(), FastifyError> {
+        Gate.finish()
+        .Err(boom("CLOSE"))
+    }
+    ..
+}
+
+test "a build that fails after stop is reported before errors from closing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Handlers.Empty, TestGate, FailingClose, LateFailure } {
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let server = fork { code_of(listen(ListenOptions { port: 18501u16, workers: 1, blocking: 3 }, stop)) }
+                let building = wait_until { => Gate.started() == 3 }
+                stop.store(true, .Release)
+                Gate.open()
+                let code = std.tasks.Task.join_ok(move server)
+                assert building
+                assert code == "WORKER"
+            }
+        }
+    }
+}
+
+/// Long-lived tasks beside the server in the starved test.
+priv const OTHER_TASKS: u64 = 20
+
+/// Whether `listen` returns after `stop` while other tasks hold threads that it needs.
+priv fn stops_when_starved(blocking: u64) -> bool needs { Application, Gate, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    let ended = std.sync.Atomic.new(false)
+    let held = std.sync.Atomic.new(0u64)
+    let release = std.sync.Atomic.new(false)
+    scope {
+        let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..OTHER_TASKS {
+            others.push_linear(fork {
+                let _ = held.fetch_add(1u64, .AcqRel)
+                while !release.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5)) }
+            })
+        }
+        let _ = wait_until { => held.load(.Acquire) == OTHER_TASKS }
+        let server = fork {
+            let good = listen(ListenOptions { port: 18500u16, workers: 1, blocking: blocking, drain_ms: 100 }, stop).is_ok()
+            ended.store(true, .Release)
+            good
+        }
+        wait_for_last_build()
+        stop.store(true, .Release)
+        let alone = wait_until { => ended.load(.Acquire) }
+        // Lets the server end even if it did not end alone.
+        release.store(true, .Release)
+        others.drain_with { move task => std.tasks.Task.join_ok(move task) }
+        let good = std.tasks.Task.join_ok(move server)
+        alone && good
+    }
+}
+
+/// Wait until no more builds start, as every thread is taken.
+priv fn wait_for_last_build() needs { Gate, std.sys.Clock } {
+    let _ = wait_until { => Gate.started() > 0 }
+    let seen: u64 = 0
+    while Gate.started() > seen {
+        seen = Gate.started()
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+}
+
+test "stop ends listen while other tasks hold the threads it needs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let limit = std.tasks.Tasks.carrier_limit()
+        let results: Vec<str> = []
+        // Enough threads, one too few (the loop gets none), and more too few.
+        for missing in [0u64, 1, 2, 16] {
+            provide { Handlers.Empty, TestGate, GatedApp(std.u64.MAX) } {
+                Gate.open()
+                // `listen` and its one loop each take a thread too.
+                let good = stops_when_starved(limit - OTHER_TASKS - 2 + missing)
+                results.push("$missing $good")
+            }
+        }
+        assert std.text.join(results, ",") == "0 true,1 true,2 true,16 true"
     }
 }
 
