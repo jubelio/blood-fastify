@@ -10,7 +10,7 @@ usage() {
   cat >&2 <<'TEXT'
 usage: run.sh [--quick] [--save] [--allow-poll]
        run.sh clean
-  --quick       a one-minute check that everything works; its numbers are rough
+  --quick       a short check that everything works; its numbers are rough
   --save        also write a report to docs/reports/ (not with --quick)
   --allow-poll  measure even where Blood cannot use io_uring, and say so
   clean         remove this benchmark's images and anything a killed run left
@@ -55,7 +55,7 @@ if [ -n "$quick" ]; then rounds=1 warmup=1 seconds=2; else rounds=3 warmup=5 sec
 
 # Always prefixed: cleanup removes the whole project, so it must never be someone else's.
 export COMPOSE_PROJECT_NAME=blood-fastify-bench-${BENCH_PROJECT:-$$}
-export WORKERS=1 SERVER_CPUS=0 LOAD_CPUS=0
+export WORKERS=1 BLOCKING=0 SERVER_CPUS=0 LOAD_CPUS=0
 work=$(mktemp -d)
 
 # If we were stopped while Docker was creating a container, it can appear after `down`.
@@ -82,7 +82,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # load SCRIPT ARGS...: run a script beside the current server.
-load() { docker compose run --rm --no-deps -T "load-$server" "$@" < /dev/null; }
+load() { docker compose run --rm --no-deps -T "load-$service" "$@" < /dev/null; }
 
 # tool ARGS...: run a command in the load image, without a server.
 tool() { docker run --rm -i --label "$LABEL" --network none blood-fastify-bench/load "$@"; }
@@ -109,24 +109,31 @@ export LOAD_CPUS
 [ "$WORKER_COUNTS" = "1 4" ] || log "notice: 4 workers need at least 5 physical cores; measuring only: $WORKER_COUNTS"
 
 touch "$work/rows"
-servers="blood fastify"
+servers="blood blood-blocking fastify"
 for round in $(seq "$rounds"); do
   for WORKERS in $WORKER_COUNTS; do
     cpus="SERVER_CPUS_$WORKERS"
     SERVER_CPUS=${!cpus}
     for server in $servers; do
-      docker compose up -d --no-build "$server" > "$work/up" 2>&1 || { cat "$work/up" >&2; die "$server did not start"; }
-      load check.mjs >&2 || { docker compose logs "$server" >&2; die "$server gives wrong answers"; }
-      [ "$server" != blood ] || check_io_uring
+      # `blood-blocking` is the `blood` service with blocking threads, compared with 4 workers only.
+      service=${server%-blocking} BLOCKING=0
+      if [ "$service" != "$server" ]; then
+        [ "$WORKERS" -eq 4 ] || continue
+        BLOCKING=64
+      fi
+      docker compose up -d --no-build "$service" > "$work/up" 2>&1 || { cat "$work/up" >&2; die "$server did not start"; }
+      load check.mjs >&2 || { docker compose logs "$service" >&2; die "$server gives wrong answers"; }
+      [ "$service" != blood ] || check_io_uring
       log "round $round of $rounds: measuring $server with $WORKERS worker(s)"
       # Cases without a row count as failed in the table.
       load measure.mjs "$server" "$WORKERS" "$round" "$warmup" "$seconds" >> "$work/rows" \
-        || { log "$server failed during the measurement:"; docker compose logs --tail 20 "$server" >&2; }
-      docker compose rm -sf "$server" > /dev/null 2>&1
+        || { log "$server failed during the measurement:"; docker compose logs --tail 20 "$service" >&2; }
+      docker compose rm -sf "$service" > /dev/null 2>&1
     done
   done
-  # Swap the order, so that neither server always runs on a warmer machine.
-  servers=$(echo "$servers" | awk '{ print $2, $1 }')
+  # Reverse the order, so that no server always runs on a warmer machine.
+  # One line in, one line out, so that the next round can reverse it back.
+  servers=$(echo "$servers" | awk '{ for (i = NF; i > 0; i--) printf "%s ", $i }')
 done
 
 failed=''
@@ -139,7 +146,7 @@ tool node report.mjs "$rounds" $WORKER_COUNTS < "$work/rows" > "$work/table" || 
     echo "**Blood used its \`Poll\` event loop**, because \`io_uring\` was unavailable in this container. These numbers do not show its default loop on Linux."
     echo
   fi
-  echo "Median of $rounds round(s) of $seconds s, each after $warmup s of warm-up. 100 connections; 20 and no warm-up for the slow case."
+  echo "Median of $rounds round(s) of $seconds s, each after $warmup s of warm-up. 100 connections; 20 for the slow case. The case with slow clients adds 10 of them. Neither of those two has a warm-up, and the one with slow clients runs for at least 10 s."
 } >> "$work/table"
 cat "$work/table"
 

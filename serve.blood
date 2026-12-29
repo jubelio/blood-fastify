@@ -1,7 +1,8 @@
 namespace blood_fastify
 
 /// Builds the application. `listen` calls it once for the primary app and once
-/// per worker, on that worker's thread. It must register the same things each time.
+/// per worker, or with `blocking` above 0 once per blocking thread, on that thread.
+/// It must register the same things each time.
 pub shareable service Application {
     fn build(mut app: Fastify) -> Result<(), FastifyError> from {};
 }
@@ -13,6 +14,8 @@ pub struct ListenOptions {
     pub port: u16
     /// Worker threads; 0 means one per available CPU.
     pub workers: u64 = 0
+    /// Threads that run handlers, so that one that waits does not stop other connections. 0 runs handlers on the workers.
+    pub blocking: u64 = 0
     /// How long open connections may take to finish after `stop`.
     pub drain_ms: u64 = 5000
 }
@@ -74,9 +77,11 @@ priv fn signal_error(error: std.sys.IoError) -> FastifyError {
 /// Returns the first error after every worker has finished.
 pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let count = if options.workers == 0 { std.tasks.Tasks.width() } else { options.workers }
-    // Each worker holds a thread until `stop`. Leave some for the caller.
-    if count + 2 > std.tasks.Tasks.carrier_limit() {
-        return .Err(fastify_error(500, "FST_ERR_LISTEN", "$count workers need more threads than the ${std.tasks.Tasks.carrier_limit()} available"))
+    // Each worker and blocking thread is held until `stop`. Leave some for the caller.
+    let limit = std.tasks.Tasks.carrier_limit()
+    if !threads_fit(limit, count, options.blocking) {
+        let wanted = if options.blocking == 0 { "$count workers" } else { "$count workers and ${options.blocking} blocking threads" }
+        return .Err(fastify_error(500, "FST_ERR_LISTEN", "$wanted need more threads than the $limit available"))
     }
     let primary = fastify()
     let started = start_primary(mut primary)
@@ -86,13 +91,19 @@ pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(),
         return .Err(error)
     }
     let view = shared_view(primary.decorations)
-    let first = run_workers(options, count, view, stop)
+    let first = if options.blocking > 0 { run_blocking(options, count, MAX_UNFINISHED, view, stop) } else { run_workers(options, count, view, stop) }
     // Shared values go last, once no worker can be using them.
     let closed = Fastify.close(move primary)
     match move first {
         .Some(error) => .Err(error)
         .None => closed
     }
+}
+
+/// Whether `limit` threads are enough for `workers` and `blocking`, with two to spare.
+priv fn threads_fit(limit: u64, workers: u64, blocking: u64) -> bool {
+    let spare = std.u64.saturating_sub(limit, 2)
+    workers <= spare && blocking <= spare - workers
 }
 
 /// Run every worker to its end and return the first error.
@@ -104,13 +115,18 @@ priv fn run_workers(options: ListenOptions, count: u64, view: SharedView, stop: 
         for _ in 0..count {
             workers.push_linear(fork { run_worker(options, count, view, stop) })
         }
-        workers.drain_with { move worker =>
-            if std.tasks.Task.join_ok(move worker) is .Err(error) {
-                if first.is_none() { first = .Some(error) }
-            }
-        }
+        join_all(move workers, mut first)
     }
     first
+}
+
+/// Wait for every task, and keep the first error in `first`.
+priv fn join_all(move tasks: Vec<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>, mut first: Option<FastifyError>) needs { std.tasks.Tasks } {
+    tasks.drain_with { move task =>
+        if std.tasks.Task.join_ok(move task) is .Err(error) {
+            if first.is_none() { first = .Some(error) }
+        }
+    }
 }
 
 priv fn start_primary(mut primary: Fastify) -> Result<(), FastifyError> needs { Application, Handlers } {
@@ -132,15 +148,36 @@ priv fn run_worker(options: ListenOptions, count: u64, view: SharedView, stop: s
 priv fn serve_worker(app: Fastify, options: ListenOptions, count: u64, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Handlers, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     provide { HttpApp(app) } {
         try {
-            // One worker takes the port exclusively; several share it.
-            let listener = if count == 1 { http.listen_on(options.addr, options.port)? } else { http.listen_reuseport_on(options.addr, options.port)? }
+            let listener = open_listener(options, count)?
             defer std.sys.Net.close_quiet(move listener)
-            let settings = http.ServeOptions { tick_ms: .Some(STOP_POLL_MS), drain_ms: options.drain_ms }
-            http.serve_on(listener, settings) { _ => if stop.load(.Acquire) { .Stop } else { .Continue } }?
+            http.serve_on(listener, serve_settings(options)) { _ => stop_action(stop) }?
             .Ok(())
         } catch {
-            std.sys.IoError { kind, .. } => .Err(fastify_error(500, "FST_ERR_LISTEN", "port ${options.port}: $kind"))
-            conflict => .Err(fastify_error(500, "FST_ERR_LISTEN", "pkg/http refused the adapter: $conflict"))
+            std.sys.IoError { kind, .. } => .Err(port_error(options, kind))
+            conflict => .Err(adapter_error("$conflict"))
         }
     }
+}
+
+// What the workers share with the connection loops in `blocking.blood`.
+
+/// The listener for one of `count` workers. One takes the port exclusively; several share it.
+priv fn open_listener(options: ListenOptions, count: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if count == 1 { http.listen_on(options.addr, options.port)? } else { http.listen_reuseport_on(options.addr, options.port)? }
+}
+
+priv fn serve_settings(options: ListenOptions) -> http.ServeOptions {
+    http.ServeOptions { tick_ms: .Some(STOP_POLL_MS), drain_ms: options.drain_ms }
+}
+
+priv fn stop_action(stop: std.sync.Atomic<bool>) -> http.TickAction {
+    if stop.load(.Acquire) { .Stop } else { .Continue }
+}
+
+priv fn port_error(options: ListenOptions, kind: std.sys.IoKind) -> FastifyError {
+    fastify_error(500, "FST_ERR_LISTEN", "port ${options.port}: $kind")
+}
+
+priv fn adapter_error(conflict: str) -> FastifyError {
+    fastify_error(500, "FST_ERR_LISTEN", "pkg/http refused the adapter: $conflict")
 }

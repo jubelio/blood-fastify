@@ -5,8 +5,8 @@ need Docker with Compose, bash, and at least 2 physical cores (5 for every case)
 Blood, Node, and the load generator are inside the images.
 
 ```sh
-benchmarks/run.sh              # the full comparison, about 16 minutes
-benchmarks/run.sh --quick      # about a minute, to check that it works
+benchmarks/run.sh              # the full comparison, about 21 minutes
+benchmarks/run.sh --quick      # about 2.5 minutes, to check that it works
 benchmarks/run.sh --save       # also write a report to docs/reports/
 benchmarks/run.sh --allow-poll # measure even without io_uring, see below
 benchmarks/run.sh clean        # remove the images
@@ -22,18 +22,27 @@ Close other programs before a full run. Numbers from different machines, or from
 | GET | `/` returns a small JSON object | routing and JSON output |
 | POST | `/` parses and returns a small JSON body | the same, plus JSON input |
 | Slow | `/slow` waits 50 ms | the cost of synchronous handlers |
+| GET while 10 slow clients run | GETs on `/`, while 10 more connections request `/slow` | how much slow requests hold up fast ones |
 
 GET and POST follow [fastify/benchmarks](https://github.com/fastify/benchmarks),
 which sends 10 pipelined requests at a time. Real clients rarely do that, so each
 also runs without pipelining.
 
-In the slow case, a blood-fastify worker serves one request at a time, while
-Fastify serves others as it waits. Fastify wins it by a wide margin. If your
-handlers wait on a database or another service, this case is closer to your app
-than the others are.
+The last case counts only the fast requests, without pipelining. It is measured for
+at least 10 s, also with `--quick`.
 
-Each case runs with 1 worker and with 4. Fastify uses `node:cluster` for 4. Before
-measuring, the script checks that both servers give the same answers.
+By default, a blood-fastify worker serves one request at a time, while Fastify
+serves others as it waits. Fastify wins the slow case by a wide margin. If your
+handlers wait on a database or another service, the last two cases are closer to
+your app than the others are. The number of the last case can differ a lot between
+runs, likely because of which workers the slow connections reach: a worker that got
+none would stay fast.
+
+Each case runs with 1 worker and with 4. Fastify uses `node:cluster` for 4. With 4
+workers, blood-fastify also runs with `blocking: 64`, which runs the
+handlers on 64 threads of their own. A second table compares that with `blocking: 0`
+and Fastify. Before measuring, the script checks that all servers give the same
+answers.
 
 ## Reading the table
 

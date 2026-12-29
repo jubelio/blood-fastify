@@ -9,9 +9,10 @@ and typed decorations, served on several threads.
 This is a community project, not an official part of Blood or Fastify.
 
 > **Pre-alpha.** Blood itself is pre-alpha, and this API can change at any time.
-> Handlers are **synchronous**: a slow handler blocks the other connections on its
-> worker, while other workers keep serving. For handlers that wait on I/O, set
-> timeouts and raise `workers`, which makes blocking rarer but does not remove it.
+> Handlers are **synchronous**: by default a slow handler blocks the other
+> connections on its worker, while other workers keep serving. For handlers that
+> wait on I/O, set timeouts and set `blocking`, which runs handlers on
+> [threads of their own](docs.md#blocking-threads). Fast routes then get slower.
 > There is no TLS, streaming, or schema validation.
 
 **Writing a plugin?** Read the

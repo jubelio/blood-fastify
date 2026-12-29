@@ -185,9 +185,9 @@ test "too many workers is a startup error" {
 }
 
 /// Serve one request, then inject `signal`; the error code and the watchers left open.
-priv fn serve_until_signal(port: u16, signal: std.sys.Signal) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl } {
+priv fn serve_until_signal(port: u16, blocking: u64, signal: std.sys.Signal) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl } {
     let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    let options = ListenOptions { port: port, workers: 2, drain_ms: 200 }
+    let options = ListenOptions { port: port, workers: 2, blocking: blocking, drain_ms: 200 }
     provide { Handlers.Empty, LogHandlers, CountingApp(0), http.LiteralLookup, http.ClientFetch(local) } {
         scope {
             let server = fork { code_of(serve(options)) }
@@ -202,8 +202,8 @@ priv fn serve_until_signal(port: u16, signal: std.sys.Signal) -> str needs { std
 test "serve stops cleanly on Ctrl-C and on SIGTERM" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
-            assert serve_until_signal(18479u16, .Int) == "good=true code= open=0"
-            assert serve_until_signal(18480u16, .Term) == "good=true code= open=0"
+            assert serve_until_signal(18479u16, 0, .Int) == "good=true code= open=0"
+            assert serve_until_signal(18480u16, 0, .Term) == "good=true code= open=0"
             let log = std.sys.Stdio.Capture.stderr_text()?
             assert log_lines(log) == "close,close,close,close,close,close,init,init,shared 1,shared 1"
             assert log.trim().ends_with("shared 1")
