@@ -48,7 +48,8 @@ When 10445 is fixed, `.Fn` routes could move back to the loop without changing t
 
 ## Limits
 
-- Paths with a `..` segment, plain or encoded, match no `.Worker` route. The loop answers them with the standard JSON 404, without running hooks.
+- Some paths never reach the app, even if a route matches: those with a segment that, once decoded, is `..`, ends in a dot or a space, or contains a control character or a backslash. Examples are `/a/../b`, `/files/name.`, and `/search/a%20`. `pkg/http` does not match them to a catch-all route, and only a matched request can move to another thread. The loop answers them with the standard JSON 404, without running hooks.
+- `Content-Type` comes before the app's other headers instead of after them.
 - `OPTIONS *` lists the registered methods in `Allow`.
 - Slow requests can still occupy every blocking thread. Fast ones then wait in the queue.
 - A trap still ends the process.
