@@ -71,6 +71,26 @@ decoy() { docker compose -p test-quick -f - "$@"; }
 decoy_file='services: { decoy: { image: blood-fastify-bench/load, network_mode: none, command: ["node", "-e", "setInterval(() => {}, 1000)"] } }'
 echo "$decoy_file" | decoy up -d > "$logs/decoy" 2>&1 || fail decoy "$(cat "$logs/decoy")"
 
+# Ctrl-C can arrive while Docker is still creating a container, which then appears after
+# cleanup has listed what to remove. This `docker` makes one appear just after `down`.
+mkdir "$logs/late"
+cat > "$logs/late/docker" <<FAKE
+#!/usr/bin/env bash
+$(command -v docker) "\$@"
+status=\$?
+if [ "\$1 \$2" = "compose down" ]; then
+  (sleep 0.3; $(command -v docker) create --label com.docker.compose.project="\$COMPOSE_PROJECT_NAME" --label blood-fastify.bench=true blood-fastify-bench/load) > /dev/null 2>&1 &
+fi
+exit \$status
+FAKE
+chmod +x "$logs/late/docker"
+PATH="$logs/late:$PATH" start late --quick --allow-poll; late=$!
+until_measuring late $late
+kill -INT -- "-$late"
+wait $late; expect_status late $? 130
+sleep 0.5
+expect_nothing_left late
+
 start quick --quick --allow-poll; quick=$!
 start interrupt --quick --allow-poll; interrupt=$!
 start killed --quick --allow-poll; killed=$!

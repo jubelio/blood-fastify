@@ -58,10 +58,22 @@ export COMPOSE_PROJECT_NAME=blood-fastify-bench-${BENCH_PROJECT:-$$}
 export WORKERS=1 SERVER_CPUS=0 LOAD_CPUS=0
 work=$(mktemp -d)
 
+# If we were stopped while Docker was creating a container, it can appear after `down`.
+remove_late_containers() {
+  local ids
+  for _ in $(seq 10); do
+    sleep 0.2
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" 2> /dev/null) || true
+    # shellcheck disable=SC2086
+    [ -z "$ids" ] || docker rm -f $ids > /dev/null 2>&1 || true
+  done
+}
+
 cleanup() {
   local status=$?
   trap '' INT TERM
   docker compose down --volumes --remove-orphans > "$work/down" 2>&1 || { cat "$work/down" >&2; log "cleanup failed; try: run.sh clean"; }
+  [ "$status" -eq 0 ] || remove_late_containers
   rm -rf "$work"
   exit "$status"
 }
