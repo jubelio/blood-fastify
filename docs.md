@@ -633,7 +633,7 @@ SIGTERM:
    `decorateShared` and `decorateLocked` initializer. Then check `ready`. An error
    here is returned before any port is opened.
 2. Start the workers, one per CPU by default. Asking for more than the CPU count
-   works, up to the [thread limit](#blocking-threads); beyond it `listen` returns an
+   works, up to the [largest size](#blocking-threads); beyond it `listen` returns an
    error. Each builds **its own app** from the same `build`, reusing the primary's
    shared values, and serves connections.
    With [`blocking`](#blocking-threads), the blocking threads build the apps instead.
@@ -686,7 +686,8 @@ What changes:
   values, or hooks, read "per blocking thread".
 - **Queue.** When every blocking thread is busy, requests wait in arrival order.
   Each worker accepts up to 1,024 unfinished requests, running or queued. Beyond
-  that a client gets a 503 with `Retry-After: 1`, and no hooks run.
+  that a client gets a 503 with `Retry-After: 1` and a plain text body instead of
+  the usual JSON error, and no hooks run.
 - **Clients that leave.** A queued request still runs, and its reply is dropped. A
   handler that writes data must not assume that the client is still there.
 - **Startup.** The port opens only once every blocking thread has built its app. If
@@ -698,8 +699,9 @@ What changes:
   connections drop and queued requests are cancelled without running. `listen`
   still waits for handlers that are running.
 - **Replies** are those of `blocking: 0`, except for some
-  [paths](#limitations), the position of `Content-Type` among the headers, and the
-  `Allow` header of `OPTIONS *`.
+  [paths](#limitations), the position of `Content-Type` among the headers, the
+  `Allow` header of `OPTIONS *`, and an added `Connection: close` when the client has
+  already closed its sending side.
 
 ## Contract for external developers
 
