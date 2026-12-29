@@ -43,6 +43,7 @@ When 10445 is fixed, `.Fn` routes could move back to the loop without changing t
 
 - The loop uses `http.serve_exchange_on` with an `Exchange` layer that holds no app and registers `/` and `/*rest` for every method as `.Worker` routes.
 - Our own `http.WorkerLane` passes requests to one `Channel` that all blocking threads read. Each loop has an `http.OffloadQueue` that carries replies back. The channel holds `workers * 1024`, so sending never blocks a loop.
+- The lane sets no reply size limit (`max_response_bytes` is `std.u64.MAX`). With a limit, the HTTP package drops the connection on a larger reply, which `blocking: 0` would send.
 - It reuses `read_request` and `write_response` from `transport.blood`. The new code lives in `blocking.blood`.
 
 ## Limits
