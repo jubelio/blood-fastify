@@ -633,8 +633,9 @@ SIGTERM:
    `decorateShared` and `decorateLocked` initializer. Then check `ready`. An error
    here is returned before any port is opened.
 2. Start the workers, one per CPU by default. Asking for more than the CPU count
-   works, up to about 250; beyond the thread limit `listen` returns an error. Each builds **its own app** from the
-   same `build`, reusing the primary's shared values, and serves connections.
+   works, up to the [thread limit](#blocking-threads); beyond it `listen` returns an
+   error. Each builds **its own app** from the same `build`, reusing the primary's
+   shared values, and serves connections.
    With [`blocking`](#blocking-threads), the blocking threads build the apps instead.
 3. Run until `stop` is true. If a worker fails, the others stop too and `listen`
    returns the first error.
@@ -664,13 +665,19 @@ handlers, and error replies.
 
 **When to turn it on:** when handlers wait, on a query or an API call. Every
 request then runs on a blocking thread, not only slow ones, so fast routes get
-slower, while handlers that wait get much faster. [The
+slower. A handler that waits is no faster, but many can wait at the same time, so
+the server completes far more of those requests. [The
 benchmarks](benchmarks/README.md) measure both.
 
 **What size:** about the number of requests you expect to be waiting at the same
-time, and no more than the database or service behind them accepts. Each thread
-builds its own app and reserves a thread from the thread limit. Slow requests can
-still fill all of them, and fast ones then wait.
+time, and no more than the database or service behind them accepts. Slow requests
+can still fill all of them, and fast ones then wait.
+
+**The largest size:** `workers` plus `blocking` can be at most the thread limit
+minus 2, or `listen` returns an error. `workers: 0` counts as one per CPU. The
+limit, `std.tasks.Tasks.carrier_limit()`, depends on the machine: usually 254 on up
+to 16 CPUs, more on larger ones, and less where the host or container limits
+threads.
 
 What changes:
 

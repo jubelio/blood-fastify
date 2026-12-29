@@ -1,7 +1,8 @@
 namespace blood_fastify
 
 /// Builds the application. `listen` calls it once for the primary app and once
-/// per worker, on that worker's thread. It must register the same things each time.
+/// per worker, or with `blocking` above 0 once per blocking thread, on that thread.
+/// It must register the same things each time.
 pub shareable service Application {
     fn build(mut app: Fastify) -> Result<(), FastifyError> from {};
 }
