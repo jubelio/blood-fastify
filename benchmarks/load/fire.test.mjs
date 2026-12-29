@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { CASES, EXPECTED_BODY } from './cases.mjs'
 import { fireCase, measuredSeconds } from './fire.mjs'
 
@@ -45,4 +46,27 @@ test('mixed-p1 is measured for at least 10 s, so that a single blocking worker a
   assert.equal(at('mixed-p1', '2'), 10)
   assert.equal(at('mixed-p1', '30'), 30)
   assert.equal(at('get-p1', '2'), 2)
+})
+
+test('mixed-p1: the background load stops when the measured load cannot run', async () => {
+  const mixed = CASES.find(({ id }) => id === 'mixed-p1')
+  let seen = 0
+  const server = createServer((_request, reply) => {
+    seen++
+    reply.end(EXPECTED_BODY)
+  }).listen(3000, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    // autocannon rejects a run without connections.
+    await assert.rejects(fireCase({ ...mixed, connections: -1 }, 1))
+    // A stopped load ends at its next 1 s tick.
+    await sleep(1500)
+    const after = seen
+    await sleep(300)
+    assert.equal(seen, after)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    await once(server, 'close')
+  }
 })

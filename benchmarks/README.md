@@ -6,7 +6,7 @@ Blood, Node, and the load generator are inside the images.
 
 ```sh
 benchmarks/run.sh              # the full comparison, about 21 minutes
-benchmarks/run.sh --quick      # about 2 minutes, to check that it works
+benchmarks/run.sh --quick      # about 2.5 minutes, to check that it works
 benchmarks/run.sh --save       # also write a report to docs/reports/
 benchmarks/run.sh --allow-poll # measure even without io_uring, see below
 benchmarks/run.sh clean        # remove the images
@@ -34,9 +34,9 @@ at least 10 s, also with `--quick`.
 By default, a blood-fastify worker serves one request at a time, while Fastify
 serves others as it waits. Fastify wins the last two cases by a wide margin. If
 your handlers wait on a database or another service, they are closer to your app
-than the others are. In the last case, the number also depends on which workers the
-slow connections reach: a worker that gets none stays fast, so it can differ a lot
-between runs.
+than the others are. The number of the last case can also differ a lot between
+runs, likely because of which workers the slow connections reach: a worker that got
+none would stay fast.
 
 Each case runs with 1 worker and with 4. Fastify uses `node:cluster` for 4. With 4
 workers, blood-fastify also runs with `blocking: 64`, which runs the

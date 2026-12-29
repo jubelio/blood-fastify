@@ -63,6 +63,25 @@ until_measuring build_interrupt $build_interrupt
 kill -INT -- "-$build_interrupt"
 wait $build_interrupt; expect_status build_interrupt $? 130
 
+# The order of a full run, with a stand-in `docker` that starts no containers.
+mkdir "$logs/order"
+cat > "$logs/order/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *topology.mjs*) printf '%s\n' "WORKER_COUNTS='1 4'" SERVER_CPUS_1=0 SERVER_CPUS_4=0 LOAD_CPUS=0 ;;
+  *report.mjs*) echo table ;;
+  "compose up "*) echo "$WORKERS ${*: -1} $BLOCKING" >> "$ORDER" ;;
+  "compose exec "*) printf 'io_uring\n%.0s' 1 2 3 4 ;;
+esac
+FAKE
+chmod +x "$logs/order/docker"
+ORDER="$logs/order.log" BENCH_SKIP_BUILD=1 PATH="$logs/order:$PATH" ./run.sh > "$logs/order.out" 2> "$logs/order.err"
+expect_status order $? 0
+forward=('1 blood 0' '1 fastify 0' '4 blood 0' '4 blood 64' '4 fastify 0')
+backward=('1 fastify 0' '1 blood 0' '4 fastify 0' '4 blood 64' '4 blood 0')
+diff <(printf '%s\n' "${forward[@]}" "${backward[@]}" "${forward[@]}") "$logs/order.log" > "$logs/order.diff" \
+  || fail order "rounds do not alternate: $(cat "$logs/order.diff")"
+
 # Build once, so that the parallel runs below only use the cache.
 docker compose build > "$logs/build" 2>&1 || { tail -n 20 "$logs/build"; exit 1; }
 

@@ -29,8 +29,12 @@ export const measuredSeconds = ({ minSeconds = 0 }, seconds) => Math.max(Number(
 export async function fireCase (one, duration) {
   // It runs until stopped, which autocannon only supports without its own threads.
   const background = one.background && fire(one.background, 3600)
-  const result = await fire(one, duration)
-  background?.stop()
+  let result
+  try {
+    result = await fire(one, duration)
+  } finally {
+    background?.stop()
+  }
   const backgroundFailed = background ? isFailed(await background, one.background) : false
   return { result, failed: isFailed(result, one) || backgroundFailed }
 }

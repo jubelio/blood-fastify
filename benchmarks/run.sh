@@ -10,7 +10,7 @@ usage() {
   cat >&2 <<'TEXT'
 usage: run.sh [--quick] [--save] [--allow-poll]
        run.sh clean
-  --quick       a two-minute check that everything works; its numbers are rough
+  --quick       a short check that everything works; its numbers are rough
   --save        also write a report to docs/reports/ (not with --quick)
   --allow-poll  measure even where Blood cannot use io_uring, and say so
   clean         remove this benchmark's images and anything a killed run left
@@ -132,7 +132,8 @@ for round in $(seq "$rounds"); do
     done
   done
   # Reverse the order, so that no server always runs on a warmer machine.
-  servers=$(echo "$servers" | awk '{ for (i = NF; i > 0; i--) print $i }')
+  # One line in, one line out, so that the next round can reverse it back.
+  servers=$(echo "$servers" | awk '{ for (i = NF; i > 0; i--) printf "%s ", $i }')
 done
 
 failed=''

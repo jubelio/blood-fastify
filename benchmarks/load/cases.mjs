@@ -18,6 +18,7 @@ export const CASES = [
   // `waits`: the server is meant to wait here, so CPU time to spare says nothing.
   { id: 'slow-p1', title: 'Slow (50 ms)', method: 'GET', path: '/slow', pipelining: 1, connections: 20, warmup: false, waits: true },
   // Only the fast requests are measured, while `background` keeps the slow ones coming. A single
-  // blocking worker answers so few of them that 2 s can see none.
-  { id: 'mixed-p1', ...get, title: 'GET while 10 slow clients run', pipelining: 1, warmup: false, waits: true, background: slowClients, minSeconds: 10 }
+  // blocking worker answers so few of them that 2 s can see none. It starts after a pause, in which
+  // the server finishes the requests that the slow case left queued, about 1 s of them.
+  { id: 'mixed-p1', ...get, title: 'GET while 10 slow clients run', pipelining: 1, warmup: false, waits: true, background: slowClients, minSeconds: 10, pauseSeconds: 2 }
 ]
