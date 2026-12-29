@@ -5,13 +5,16 @@ namespace blood_fastify
 priv layer HttpApp(app: view Fastify): http.App needs { Handlers } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
 
-    fn handle(mut req: http.Request) -> http.Response {
-        let .Some(options) = read_request(req) else {
-            return write_response(plain_reply(400, "request target or header is not UTF-8"))
-        }
-        write_response(app.inject(options))
-    }
+    fn handle(mut req: http.Request) -> http.Response { answer(app, req) }
 }
+
+/// Run a wire request through `app`.
+priv fn answer(app: Fastify, req: http.Request) -> http.Response needs { Handlers } {
+    let .Some(options) = read_request(req) else { return write_response(not_utf8_reply()) }
+    write_response(app.inject(options))
+}
+
+priv fn not_utf8_reply() -> Reply { plain_reply(400, "request target or header is not UTF-8") }
 
 /// Copy a wire request, or `.None` if its target or headers are not UTF-8.
 priv fn read_request(req: http.Request) -> Option<InjectOptions> {

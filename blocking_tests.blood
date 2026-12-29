@@ -1,0 +1,243 @@
+namespace blood_fastify
+
+priv const LARGE_REPLY: u64 = 20000000
+
+/// Serves the `wait/` ids: each logs when it starts and ends, and waits `ms` between.
+priv layer WaitHandlers(ms: i64): Handlers needs { Handlers, std.sys.Stdio, std.sys.Clock } {
+    fn has(id: str) -> bool { id.starts_with("wait/") || Handlers.has(id) }
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+        std.sys.Stdio.eprintln("start")
+        std.sys.Clock.sleep(std.time.millis(ms))
+        std.sys.Stdio.eprintln("end")
+        reply.send_text("slow")
+    }
+    ..
+}
+
+priv fn echo_request(mut q: Request, mut r: Reply) -> Result<(), FastifyError> {
+    r.send_text("${q.method} ${q.path} ${q.query} ${q.param("id") ?? "-"} ${q.header("x-in") ?? "-"}")
+}
+priv fn echo_json(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send(q.body_as<Map<str, u64>>()?) }
+priv fn fails_busy(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { .Err(boom("BUSY")) }
+priv fn send_large(mut q: Request, mut r: Reply) -> Result<(), FastifyError> { r.send_bytes(Vec.filled<u8>(LARGE_REPLY, 'x')) }
+
+priv layer SocketApp: Application {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> {
+        for method in std.Variants.values<http.Method>() {
+            for path in ["/", "/items/{id}"] {
+                app.route(RouteOptions { method: http.method_name(method), path: path.clone(), handler: .Fn(echo_request), hooks: [] })?
+            }
+        }
+        app.post("/json", .Fn(echo_json))?
+        app.route(RouteOptions { method: "GET", path: "/hooked", handler: .Fn(echo_request), hooks: [.OnRequest(.Fn(parent_hook)), .OnRequest(.Fn(child_hook))] })?
+        app.get("/fails", .Fn(fails_busy))?
+        app.get("/large", .Fn(send_large))?
+        app.get("/a", .Fn(hello))?
+        app.get("/b", .Fn(echo_request))?
+        app.get("/fast", .Fn(hello))?
+        app.get("/slow", .Service("wait/slow"))
+    }
+}
+
+/// Run `client` while `listen` serves, then stop it and expect no error.
+priv fn while_serving<R>(options: ListenOptions, client: || -> R from { client }) -> R needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { code_of(listen(options, stop)) }
+        let result = client()
+        stop.store(true, .Release)
+        let code = std.tasks.Task.join_ok(move server)
+        assert code == ""
+        result
+    }
+}
+
+/// Connect to `port`, waiting while the server starts.
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..500 {
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+            .Ok(fd) => { return fd }
+            .Err(_) => { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+    }
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Send `wire` on one connection and return all that comes back until it closes.
+priv fn talk(port: u16, wire: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, wire)?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 1048576)? > 0 {}
+        got.to_str() ?? "not UTF-8"
+    } catch {
+        std.sys.IoError { kind, .. } => "failed: $kind"
+    }
+}
+
+priv fn wire_request(method: str, target: str, headers: str, body: str) -> str {
+    "$method $target HTTP/1.1\r\nHost: test\r\nX-In: sent\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// A last request, so that the server closes the connection after answering it.
+priv fn last_request(target: str) -> str { wire_request("GET", target, "Connection: close\r\n", "") }
+
+/// Without `Date`, and with `Content-Type` first in each head: `pkg/http` places it
+/// differently in the two modes. Other headers keep their order.
+priv fn comparable(replies: str) -> str {
+    let kept: Vec<str> = []
+    let head: u64 = 0
+    for line in replies.split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("date:") { continue }
+        if lower.starts_with("content-type:") {
+            kept.insert(head, line.clone()) ?? ()
+            continue
+        }
+        kept.push(line.clone())
+        // A status line can follow the body before it.
+        if line.contains("HTTP/1.1 ") { head = kept.len() }
+    }
+    std.text.join(kept, "\r\n")
+}
+
+priv fn sample_requests() -> Vec<str> {
+    let requests: Vec<str> = []
+    for method in std.Variants.values<http.Method>() {
+        if method is .Connect { continue }
+        for target in ["/", "/items/7?q=a%20b", "/nope"] {
+            requests.push(wire_request(http.method_name(method), target, "", ""))
+        }
+    }
+    requests.push(wire_request("POST", "/json", "Content-Type: application/json\r\n", "{\"a\":1}"))
+    requests.push(wire_request("POST", "/json", "Content-Type: application/json\r\n", "{\"a\":"))
+    requests.push(wire_request("POST", "/json", "Content-Type: application/x-other\r\n", "a=1"))
+    requests.push(wire_request("GET", "/hooked", "", ""))
+    requests.push(wire_request("GET", "/fails", "", ""))
+    requests.push(wire_request("GET", "/a/../b", "", ""))
+    requests.push(wire_request("HEAD", "/a/../b", "", ""))
+    for target in ["/a/%2e%2e/b?q=1", "/items/%ff", "//a", "/a/", "/items/", "http://test/a", "http://test"] {
+        requests.push(wire_request("GET", target, "", ""))
+    }
+    requests
+}
+
+/// The reply to each sample request, on a connection that a second request then reuses.
+priv fn sample_replies(port: u16, blocking: u64) -> Vec<str> needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    provide { Handlers.Empty, WaitHandlers(0), SocketApp } {
+        while_serving(ListenOptions { port: port, workers: 2, blocking: blocking, drain_ms: 200 }) { =>
+            let replies: Vec<str> = []
+            for request in sample_requests() {
+                replies.push(comparable(talk(port, "$request${last_request("/a")}")))
+            }
+            replies
+        }
+    }
+}
+
+test "blocking threads give the same replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let requests = sample_requests()
+        let plain = sample_replies(18483u16, 0)
+        let blocking = sample_replies(18484u16, 2)
+        assert plain.len() == requests.len()
+        assert blocking.len() == requests.len()
+        for i in 0..requests.len() {
+            // Both requests were answered, so equal replies are not equal failures.
+            assert plain[i].starts_with("HTTP/1.1 ")
+            assert plain[i].ends_with("\r\n\r\nhello world")
+            assert "${requests[i]}${blocking[i]}" == "${requests[i]}${plain[i]}"
+        }
+        let dotted = talk_dotted()
+        assert dotted.starts_with("HTTP/1.1 404 ")
+        assert dotted.ends_with("\r\n\r\n{\"message\":\"Route GET:/a/../b not found\",\"error\":\"Not Found\",\"statusCode\":404}")
+    }
+}
+
+priv fn talk_dotted() -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    provide { Handlers.Empty, WaitHandlers(0), SocketApp } {
+        while_serving(ListenOptions { port: 18485u16, workers: 1, blocking: 1, drain_ms: 200 }) { => talk(18485u16, last_request("/a/../b")) }
+    }
+}
+
+test "a large reply arrives whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Handlers.Empty, SocketApp, WaitHandlers(0) } {
+        let reply = while_serving(ListenOptions { port: 18486u16, workers: 1, blocking: 1 }) { => talk(18486u16, last_request("/large")) }
+        let start = (reply.find("\r\n\r\n") ?? 0) + 4
+        assert reply.starts_with("HTTP/1.1 200 ")
+        assert reply.len() - start == LARGE_REPLY
+        assert std.bytes.of_str(reply[start..reply.len()]) == Vec.filled<u8>(LARGE_REPLY, 'x')
+    }
+}
+
+test "pipelined replies keep their order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, Handlers.Empty, SocketApp, WaitHandlers(100) } {
+            let wire = "${wire_request("GET", "/slow", "", "")}${wire_request("GET", "/a", "", "")}${last_request("/b")}"
+            let replies = while_serving(ListenOptions { port: 18487u16, workers: 1, blocking: 3 }) { => talk(18487u16, wire) }
+            let slow = replies.find("\r\n\r\nslow") ?? std.u64.MAX
+            let a = replies.find("\r\n\r\nhello world") ?? std.u64.MAX
+            let b = replies.find("\r\n\r\nGET /b") ?? std.u64.MAX
+            assert slow < a
+            assert a < b
+            assert b < std.u64.MAX
+        }
+    }
+}
+
+priv struct Overtake {
+    /// The log and the time when the fast reply had arrived.
+    log: str
+    took_ms: u64
+    fast: str
+    slow: str
+}
+
+/// Ask for `/fast` once the handler of `/slow` has started.
+priv fn overtake(port: u16) -> Overtake needs { std.sys.Net, std.sys.Clock, std.sys.Stdio.CaptureControl, std.tasks.Tasks } {
+    scope {
+        let slow = fork { talk(port, last_request("/slow")) }
+        let _ = wait_for_builds(1)
+        let before = std.sys.Clock.now()
+        let fast = talk(port, last_request("/fast"))
+        let took_ms = (std.sys.Clock.now() - before) / 1000000
+        let log = log_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        Overtake { log: log, took_ms: took_ms, fast: fast, slow: std.tasks.Task.join_ok(move slow) }
+    }
+}
+
+test "a waiting handler does not stop other requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, Handlers.Empty, SocketApp, WaitHandlers(500) } {
+            let seen = while_serving(ListenOptions { port: 18488u16, workers: 1, blocking: 2 }) { => overtake(18488u16) }
+            assert seen.fast.ends_with("hello world")
+            assert seen.log == "start"
+            assert seen.took_ms < 250
+            assert seen.slow.ends_with("slow")
+        }
+    }
+}
+
+test "each blocking thread builds and closes one app" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, Handlers.Empty, LogHandlers, CountingApp(0) } {
+            let reply = while_serving(ListenOptions { port: 18489u16, workers: 2, blocking: 3, drain_ms: 200 }) { => talk(18489u16, last_request("/hit?1")) }
+            assert reply.ends_with("hit 1")
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log_lines(log) == "close,close,close,close,init,shared 1"
+            assert log.trim().ends_with("shared 1")
+        }
+    }
+}
+
+test "more threads than there are is a startup error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Handlers.Empty, SocketApp } {
+        let stop = std.sync.Atomic.new(false)
+        let limit = std.tasks.Tasks.carrier_limit()
+        assert code_of(listen(ListenOptions { port: 18490u16, workers: 1, blocking: limit - 2 }, stop)) == "FST_ERR_LISTEN"
+        assert code_of(listen(ListenOptions { port: 18490u16, workers: 1, blocking: std.u64.MAX }, stop)) == "FST_ERR_LISTEN"
+        assert code_of(listen(ListenOptions { port: 18490u16, workers: std.u64.MAX, blocking: 1 }, stop)) == "FST_ERR_LISTEN"
+    }
+}
