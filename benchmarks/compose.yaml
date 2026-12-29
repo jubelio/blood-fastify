@@ -6,7 +6,7 @@ x-server: &server
   network_mode: none
   # The default profile blocks io_uring, which Blood's HTTP server uses.
   security_opt: ["seccomp=${BENCH_SECCOMP:-unconfined}"]
-  environment: { WORKERS: "${WORKERS:-1}" }
+  environment: { WORKERS: "${WORKERS:-1}", BLOCKING: "${BLOCKING:-0}" }
   stop_grace_period: 2s
 
 x-load: &load

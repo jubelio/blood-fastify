@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests run.sh against real containers. Takes about two minutes once the images are built.
+# Tests run.sh against real containers. Takes about three minutes once the images are built.
 # `clean` is tested last, so this removes the benchmark's images.
 set -uo pipefail
 # A shell starts `&` jobs with Ctrl-C ignored, and bash cannot undo that for itself or for
@@ -116,7 +116,12 @@ grep -q io_uring "$logs/seccomp.err" || fail seccomp "io_uring is not named"
 expect_nothing_left seccomp
 
 wait $quick; expect_status quick $? 0
-[ "$(grep -cE '^\| (GET|POST|Slow)' "$logs/quick.out")" -ge 5 ] || fail quick "the table is incomplete"
+[ "$(grep -cE '^\| (GET|POST|Slow)' "$logs/quick.out")" -ge 6 ] || fail quick "the table is incomplete"
+grep -q '^| GET while 10 slow clients run | 1 |' "$logs/quick.out" || fail quick "no mixed case"
+# Machines with fewer than 5 cores measure 1 worker only, and have no second table.
+if grep -q '^| GET | 4 |' "$logs/quick.out"; then
+  grep -q 'With 64 blocking threads, 4 workers' "$logs/quick.out" || fail quick "no table for blocking threads"
+fi
 ! grep -q failed "$logs/quick.out" || fail quick "a case failed"
 expect_nothing_left quick
 cat "$logs/quick.out"
