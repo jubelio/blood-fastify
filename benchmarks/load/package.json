@@ -1,0 +1,7 @@
+{
+  "name": "load",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "dependencies": { "autocannon": "9.0.0" }
+}

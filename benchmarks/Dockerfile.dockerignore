@@ -1,0 +1,5 @@
+.git
+.superpowers
+assets
+docs
+**/node_modules
