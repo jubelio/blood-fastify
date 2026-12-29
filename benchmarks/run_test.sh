@@ -105,11 +105,13 @@ echo "$decoy_file" | decoy down -t 0 > "$logs/decoy" 2>&1
 
 # Docker leaves the old image untagged when a rebuild replaces it.
 old=$(printf 'FROM blood-fastify-bench/load\nLABEL superseded=true\n' | docker build -q -)
+printf 'FROM scratch\nLABEL bystander=true\n' | docker build -q -t bench-test-bystander - > /dev/null
 docker image inspect "$old" > /dev/null || fail clean "no superseded image to test with"
 ./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
 [ -z "$(docker images -q 'blood-fastify-bench/*')" ] || fail clean "images remain"
 ! docker image inspect "$old" > /dev/null 2>&1 || fail clean "a superseded image remains"
-docker image inspect node:26.12.1-trixie-slim > /dev/null 2>&1 || fail clean "removed the Node base image"
+docker image inspect bench-test-bystander > /dev/null 2>&1 || fail clean "removed an unrelated image"
+docker image rm bench-test-bystander > /dev/null 2>&1
 ./run.sh clean > "$logs/clean.out" 2> "$logs/clean.err"; expect_status clean $? 0
 
 [ "$failures" -eq 0 ] && echo "all passed"

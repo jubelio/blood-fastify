@@ -59,7 +59,7 @@ Containers are removed when the script ends, fails, or is stopped with Ctrl-C. I
 publishes no ports and creates no networks or volumes. If it was killed outright,
 `run.sh clean` removes what is left.
 
-`clean` leaves the `node` and `debian` base images and Docker's build cache, because
+`clean` leaves Docker's build cache, and any `node` and `debian` base images, because
 other projects may use them.
 
 ## Changing it
