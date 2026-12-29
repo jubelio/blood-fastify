@@ -19,10 +19,8 @@ priv fn run_blocking(options: ListenOptions, count: u64, limit: u64, view: Share
     let first: Option<FastifyError> = .None
     // Room for all that the loops accept, so sending never finds it full.
     let work = std.sync.Channel.new<Work>(count * limit)
-    // One message per task: a loop has a thread, or a blocking thread has built its app or failed to.
-    let ready = std.sync.Channel.new<Option<FastifyError>>(count + options.blocking)
-    // One message per loop to open the port. Closed without any if the server must not start.
-    let go = std.sync.Channel.new<()>(count)
+    // One message per thread once its app is built, with the error if that failed.
+    let ready = std.sync.Channel.new<Option<FastifyError>>(options.blocking)
     let cancelled = std.sync.Atomic.new(false)
     let closing: Option<FastifyError> = .None
     scope {
@@ -30,18 +28,15 @@ priv fn run_blocking(options: ListenOptions, count: u64, limit: u64, view: Share
         for _ in 0..options.blocking {
             threads.push_linear(fork { run_blocking_thread(view, ready, work, cancelled, stop) })
         }
-        let loops = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
-        for _ in 0..count {
-            loops.push_linear(fork { run_loop(options, count, ready, go, work, limit, stop) })
+        // Only now open the port, so that a failed build leaves no client waiting.
+        if wait_until_ready(ready, options.blocking, stop, mut first) {
+            let loops = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
+            for _ in 0..count {
+                loops.push_linear(fork { run_loop(options, count, work, limit, stop) })
+            }
+            // Runs a loop on this thread if no other is free, so do not wait here for loops to start.
+            join_all(move loops, mut first)
         }
-        if wait_until_ready(ready, count + options.blocking, stop, mut first) {
-            for _ in 0..count { let _ = std.sync.Channel.try_send(go, ()) }
-        } else {
-            // Ends the blocking threads, which makes room for tasks that have none yet.
-            std.sync.Channel.close(work)
-        }
-        std.sync.Channel.close(go)
-        join_all(move loops, mut first)
         // Nothing sends any more, and no client waits for what is still queued.
         cancelled.store(true, .Release)
         std.sync.Channel.close(work)
@@ -50,7 +45,6 @@ priv fn run_blocking(options: ListenOptions, count: u64, limit: u64, view: Share
     // A build can also fail after the wait has ended. Its error goes before one from closing.
     keep_error(ready, mut first)
     if first.is_none() { first = move closing }
-    std.sync.Channel.release(move go)
     std.sync.Channel.release(move ready)
     // Left over only if no thread was there to take it.
     std.sync.Channel.close_drain(move work) { move item =>
@@ -59,8 +53,8 @@ priv fn run_blocking(options: ListenOptions, count: u64, limit: u64, view: Share
     first
 }
 
-/// Wait for `count` messages. False once one has an error, kept in `first`, or `stop` is set:
-/// tasks may still be waiting for a thread then, and would never send theirs.
+/// Wait until `count` threads have built their apps. False once a build fails, with its error in
+/// `first`, or once `stop` is set. A task that gets no thread never reports.
 priv fn wait_until_ready(ready: std.sync.Channel<Option<FastifyError>>, count: u64, stop: std.sync.Atomic<bool>, mut first: Option<FastifyError>) -> bool {
     let missing = count
     while missing > 0 && first.is_none() && !stop.load(.Acquire) {
@@ -88,12 +82,6 @@ priv fn keep_error(ready: std.sync.Channel<Option<FastifyError>>, mut first: Opt
     }
 }
 
-/// Wait for the message that lets a loop start; false if there will be none.
-priv fn may_go(go: std.sync.Channel<()>) -> bool {
-    let next: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(go)
-    next.is_ok()
-}
-
 /// Build an app, report to `ready`, and answer requests until the channel closes.
 /// The result is the error from closing the app.
 priv fn run_blocking_thread(view: SharedView, ready: std.sync.Channel<Option<FastifyError>>, work: std.sync.Channel<Work>, cancelled: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers } {
@@ -102,7 +90,7 @@ priv fn run_blocking_thread(view: SharedView, ready: std.sync.Channel<Option<Fas
     let app = app_with(decorations_worker(view))
     let built = Application.build(mut app)
     let good = built.is_ok()
-    // There is room for one message per task.
+    // There is room for one message per thread.
     let _ = std.sync.Channel.try_send(ready, built.err())
     if good { answer_work(app, work, cancelled) }
     // Without this thread, requests could wait forever.
@@ -129,11 +117,8 @@ priv fn answer_work(app: Fastify, work: std.sync.Channel<Work>, cancelled: std.s
     }
 }
 
-/// Report to `ready`, wait for `go`, and serve connections until `stop`, or until this loop
-/// fails, which sets `stop`.
-priv fn run_loop(options: ListenOptions, count: u64, ready: std.sync.Channel<Option<FastifyError>>, go: std.sync.Channel<()>, work: std.sync.Channel<Work>, limit: u64, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let _ = std.sync.Channel.try_send(ready, .None)
-    if !may_go(go) { return .Ok(()) }
+/// Serve connections until `stop`, or until this loop fails, which sets `stop`.
+priv fn run_loop(options: ListenOptions, count: u64, work: std.sync.Channel<Work>, limit: u64, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let served = provide { http.SseHub.None, http.PipeLane.None, BlockingExchange, BlockingLane(work, limit), StopTicker(stop) } {
         try {
             let listener = open_listener(options, count)?

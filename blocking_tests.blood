@@ -490,6 +490,10 @@ priv layer LoggedNet: std.sys.Net needs { std.sys.Net, std.sys.Stdio } {
     ..
 }
 
+priv fn port_opened() -> bool needs { std.sys.Stdio.CaptureControl } {
+    (std.sys.Stdio.Capture.stderr_text() ?? "").contains("listen")
+}
+
 /// The code from `listen`, or "late" if it took two seconds.
 priv fn prompt_code(options: ListenOptions) -> str needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let before = std.sys.Clock.now()
@@ -579,11 +583,12 @@ test "a build that fails after stop is reported before errors from closing" {
     }
 }
 
-/// Long-lived tasks beside the server in the starved test.
+/// Long-lived tasks beside the server in the test below.
 priv const OTHER_TASKS: u64 = 20
 
-/// Whether `listen` returns after `stop` while other tasks hold threads that it needs.
-priv fn stops_when_starved(blocking: u64) -> bool needs { Application, Gate, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Whether the port opened before `stop`, and whether `listen` returned after it, while other
+/// tasks hold threads that it needs. Waits for the port only if it `should_open`.
+priv fn run_starved(blocking: u64, should_open: bool) -> str needs { Application, Gate, Handlers, std.sys.Stdio.CaptureControl, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let stop = std.sync.Atomic.new(false)
     let ended = std.sync.Atomic.new(false)
     let held = std.sync.Atomic.new(0u64)
@@ -603,17 +608,18 @@ priv fn stops_when_starved(blocking: u64) -> bool needs { Application, Gate, Han
             good
         }
         wait_for_last_build()
+        let opened = if should_open { wait_until { => port_opened() } } else { port_opened() }
         stop.store(true, .Release)
         let alone = wait_until { => ended.load(.Acquire) }
         // Lets the server end even if it did not end alone.
         release.store(true, .Release)
         others.drain_with { move task => std.tasks.Task.join_ok(move task) }
         let good = std.tasks.Task.join_ok(move server)
-        alone && good
+        "opened=$opened stopped=${alone && good}"
     }
 }
 
-/// Wait until no more builds start, as every thread is taken.
+/// Wait until no more builds start: all have, or every thread is taken.
 priv fn wait_for_last_build() needs { Gate, std.sys.Clock } {
     let _ = wait_until { => Gate.started() > 0 }
     let seen: u64 = 0
@@ -623,20 +629,20 @@ priv fn wait_for_last_build() needs { Gate, std.sys.Clock } {
     }
 }
 
-test "stop ends listen while other tasks hold the threads it needs" {
+test "listen works while other tasks hold threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let limit = std.tasks.Tasks.carrier_limit()
+        // The other tasks, this test, `listen` and the blocking threads take every thread.
+        // None is left for the loop, which then runs on the thread of `listen`.
+        let most = std.tasks.Tasks.carrier_limit() - OTHER_TASKS - 2
         let results: Vec<str> = []
-        // Enough threads, one too few (the loop gets none), and more too few.
+        // How many blocking threads can not start. The port opens only once all have.
         for missing in [0u64, 1, 2, 16] {
-            provide { Handlers.Empty, TestGate, GatedApp(std.u64.MAX) } {
+            provide { std.sys.Stdio.Capture, LoggedNet, Handlers.Empty, TestGate, GatedApp(std.u64.MAX) } {
                 Gate.open()
-                // `listen` and its one loop each take a thread too.
-                let good = stops_when_starved(limit - OTHER_TASKS - 2 + missing)
-                results.push("$missing $good")
+                results.push("$missing ${run_starved(most + missing, missing == 0)}")
             }
         }
-        assert std.text.join(results, ",") == "0 true,1 true,2 true,16 true"
+        assert std.text.join(results, ",") == "0 opened=true stopped=true,1 opened=false stopped=true,2 opened=false stopped=true,16 opened=false stopped=true"
     }
 }
 
