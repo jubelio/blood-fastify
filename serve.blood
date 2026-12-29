@@ -78,8 +78,7 @@ pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(),
     let count = if options.workers == 0 { std.tasks.Tasks.width() } else { options.workers }
     // Each worker and blocking thread is held until `stop`. Leave some for the caller.
     let limit = std.tasks.Tasks.carrier_limit()
-    let spare = std.u64.saturating_sub(limit, 2)
-    if count > spare || options.blocking > spare - count {
+    if !threads_fit(limit, count, options.blocking) {
         let wanted = if options.blocking == 0 { "$count workers" } else { "$count workers and ${options.blocking} blocking threads" }
         return .Err(fastify_error(500, "FST_ERR_LISTEN", "$wanted need more threads than the $limit available"))
     }
@@ -91,13 +90,19 @@ pub fn listen(options: ListenOptions, stop: std.sync.Atomic<bool>) -> Result<(),
         return .Err(error)
     }
     let view = shared_view(primary.decorations)
-    let first = if options.blocking > 0 { run_blocking(options, count, view, stop) } else { run_workers(options, count, view, stop) }
+    let first = if options.blocking > 0 { run_blocking(options, count, MAX_UNFINISHED, view, stop) } else { run_workers(options, count, view, stop) }
     // Shared values go last, once no worker can be using them.
     let closed = Fastify.close(move primary)
     match move first {
         .Some(error) => .Err(error)
         .None => closed
     }
+}
+
+/// Whether `limit` threads are enough for `workers` and `blocking`, with two to spare.
+priv fn threads_fit(limit: u64, workers: u64, blocking: u64) -> bool {
+    let spare = std.u64.saturating_sub(limit, 2)
+    workers <= spare && blocking <= spare - workers
 }
 
 /// Run every worker to its end and return the first error.

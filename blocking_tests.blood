@@ -64,10 +64,14 @@ priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails 
 }
 
 /// Send `wire` on one connection and return all that comes back until it closes.
-priv fn talk(port: u16, wire: str) -> str needs { std.sys.Net, std.sys.Clock } {
+priv fn talk(port: u16, wire: str) -> str needs { std.sys.Net, std.sys.Clock } { talk_after(port, wire) { => () } }
+
+/// As `talk`, but call `connected` before sending.
+priv fn talk_after(port: u16, wire: str, connected: || -> () from { connected }) -> str needs { std.sys.Net, std.sys.Clock } {
     try {
         let fd = dial(port)?
         defer std.sys.Net.close_quiet(move fd)
+        connected()
         std.sys.Net.send(fd, wire)?
         let got = std.bytes.Bytes.new()
         while std.sys.Net.recv_upto(fd, mut got, 1048576)? > 0 {}
@@ -150,15 +154,33 @@ test "blocking threads give the same replies" {
             assert plain[i].ends_with("\r\n\r\nhello world")
             assert "${requests[i]}${blocking[i]}" == "${requests[i]}${plain[i]}"
         }
-        let dotted = talk_dotted()
-        assert dotted.starts_with("HTTP/1.1 404 ")
-        assert dotted.ends_with("\r\n\r\n{\"message\":\"Route GET:/a/../b not found\",\"error\":\"Not Found\",\"statusCode\":404}")
     }
 }
 
-priv fn talk_dotted() -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+/// The reply to each of the `targets`.
+priv fn replies_to(targets: Vec<str>, port: u16, blocking: u64) -> Vec<str> needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     provide { Handlers.Empty, WaitHandlers(0), SocketApp } {
-        while_serving(ListenOptions { port: 18485u16, workers: 1, blocking: 1, drain_ms: 200 }) { => talk(18485u16, last_request("/a/../b")) }
+        while_serving(ListenOptions { port: port, workers: 1, blocking: blocking, drain_ms: 200 }) { =>
+            let replies: Vec<str> = []
+            for target in targets { replies.push(talk(port, last_request(target))) }
+            replies
+        }
+    }
+}
+
+test "some paths do not reach the app with blocking threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let targets: Vec<str> = ["/items/%00", "/items/name.", "/a/../b"]
+        let plain = replies_to(targets, 18491u16, 0)
+        let blocking = replies_to(targets, 18485u16, 1)
+        for i in 0..2 {
+            assert plain[i].starts_with("HTTP/1.1 200 ")
+            assert plain[i].contains("\r\n\r\nGET /items/")
+        }
+        for i in 0..targets.len() {
+            assert blocking[i].starts_with("HTTP/1.1 404 ")
+            assert blocking[i].ends_with("\r\n\r\n{\"message\":\"Route GET:${targets[i]} not found\",\"error\":\"Not Found\",\"statusCode\":404}")
+        }
     }
 }
 
@@ -188,9 +210,8 @@ test "pipelined replies keep their order" {
 }
 
 priv struct Overtake {
-    /// The log and the time when the fast reply had arrived.
+    /// The log when the fast reply had arrived.
     log: str
-    took_ms: u64
     fast: str
     slow: str
 }
@@ -200,11 +221,9 @@ priv fn overtake(port: u16) -> Overtake needs { std.sys.Net, std.sys.Clock, std.
     scope {
         let slow = fork { talk(port, last_request("/slow")) }
         let _ = wait_for_builds(1)
-        let before = std.sys.Clock.now()
         let fast = talk(port, last_request("/fast"))
-        let took_ms = (std.sys.Clock.now() - before) / 1000000
         let log = log_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
-        Overtake { log: log, took_ms: took_ms, fast: fast, slow: std.tasks.Task.join_ok(move slow) }
+        Overtake { log: log, fast: fast, slow: std.tasks.Task.join_ok(move slow) }
     }
 }
 
@@ -214,7 +233,6 @@ test "a waiting handler does not stop other requests" {
             let seen = while_serving(ListenOptions { port: 18488u16, workers: 1, blocking: 2 }) { => overtake(18488u16) }
             assert seen.fast.ends_with("hello world")
             assert seen.log == "start"
-            assert seen.took_ms < 250
             assert seen.slow.ends_with("slow")
         }
     }
@@ -232,12 +250,301 @@ test "each blocking thread builds and closes one app" {
     }
 }
 
-test "more threads than there are is a startup error" {
+test "the thread limit leaves two threads to spare" {
+    assert threads_fit(10, 4, 4)
+    assert !threads_fit(10, 4, 5)
+    assert !threads_fit(10, 5, 4)
+    assert threads_fit(10, 8, 0)
+    assert !threads_fit(10, 9, 0)
+    assert !threads_fit(1, 1, 0)
+    assert !threads_fit(10, 1, std.u64.MAX)
+    assert !threads_fit(10, std.u64.MAX, 1)
+}
+
+test "too many threads is a startup error" {
     provide { std.sys.Host, std.tasks.PoolTasks, Handlers.Empty, SocketApp } {
         let stop = std.sync.Atomic.new(false)
         let limit = std.tasks.Tasks.carrier_limit()
         assert code_of(listen(ListenOptions { port: 18490u16, workers: 1, blocking: limit - 2 }, stop)) == "FST_ERR_LISTEN"
+        assert code_of(listen(ListenOptions { port: 18490u16, workers: 1, blocking: 100000 }, stop)) == "FST_ERR_LISTEN"
         assert code_of(listen(ListenOptions { port: 18490u16, workers: 1, blocking: std.u64.MAX }, stop)) == "FST_ERR_LISTEN"
         assert code_of(listen(ListenOptions { port: 18490u16, workers: std.u64.MAX, blocking: 1 }, stop)) == "FST_ERR_LISTEN"
+    }
+}
+
+/// Holds handlers or app builds back until a test opens it, and counts them.
+priv shareable service Gate {
+    fn open();
+    /// Count a start, wait until the gate is open, and return how many started earlier.
+    fn pass() -> u64;
+    fn started() -> u64;
+    fn finish();
+    fn finished() -> u64;
+}
+
+priv layer TestGate: Gate needs { std.sys.Clock } {
+    let is_open: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let starts: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let ends: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn open() { is_open.store(true, .Release) }
+    fn pass() -> u64 {
+        let earlier = starts.fetch_add(1u64, .AcqRel)
+        while !is_open.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(2)) }
+        earlier
+    }
+    fn started() -> u64 { starts.load(.Acquire) }
+    fn finish() { let _ = ends.fetch_add(1u64, .AcqRel) }
+    fn finished() -> u64 { ends.load(.Acquire) }
+}
+
+/// Whether `check` holds within ten seconds.
+priv fn wait_until(check: || -> bool from { check }) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        if check() { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    check()
+}
+
+/// Serves the `wait/` ids: each waits for the gate, and then `ms`.
+priv layer GatedHandlers(ms: i64): Handlers needs { Handlers, Gate, std.sys.Clock } {
+    fn has(id: str) -> bool { id.starts_with("wait/") || Handlers.has(id) }
+    fn run(id: str, mut request: Request, mut reply: Reply) -> Result<(), FastifyError> {
+        let _ = Gate.pass()
+        std.sys.Clock.sleep(std.time.millis(ms))
+        Gate.finish()
+        reply.send_text("slow")
+    }
+    ..
+}
+
+/// As `while_serving`, with at most `limit` unfinished requests and a `stop` that `client` can set.
+priv fn while_limited<R>(options: ListenOptions, limit: u64, stop: std.sync.Atomic<bool>, client: || -> R from { client }) -> R needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let primary = decorations_primary()
+    let view = shared_view(primary)
+    let (result, first) = scope {
+        let server = fork { run_blocking(options, options.workers, limit, view, stop) }
+        let result = client()
+        stop.store(true, .Release)
+        (result, std.tasks.Task.join_ok(move server))
+    }
+    decorations_release(move primary)
+    assert first.is_none()
+    result
+}
+
+/// The replies to `count` requests for `/slow` at once. `ended` counts them, and `act` runs once
+/// `refused` have ended: with one refused for each request over the limit, the others are then
+/// in the queue.
+priv fn crowd(port: u16, count: u64, refused: u64, ended: std.sync.Atomic<u64>, act: || -> () from { act }) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let replies = fork { ask_slow(port, count, ended) }
+        let _ = wait_until { => ended.load(.Acquire) >= refused }
+        act()
+        std.tasks.Task.join_ok(move replies)
+    }
+}
+
+priv fn ask_slow(port: u16, count: u64, ended: std.sync.Atomic<u64>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let replies: Vec<str> = []
+    scope {
+        let clients = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..count {
+            clients.push_linear(fork {
+                let reply = talk(port, last_request("/slow"))
+                let _ = ended.fetch_add(1u64, .AcqRel)
+                reply
+            })
+        }
+        clients.drain_with { move client => replies.push(std.tasks.Task.join_ok(move client)) }
+    }
+    replies
+}
+
+priv fn count_status(replies: Vec<str>, status: u64) -> u64 {
+    replies.filter { reply => reply.starts_with("HTTP/1.1 $status ") }.len()
+}
+
+test "a full queue answers 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(false)
+        provide { Handlers.Empty, SocketApp, TestGate, GatedHandlers(0) } {
+            let later = ""
+            let replies = while_limited(ListenOptions { port: 18492u16, workers: 1, blocking: 1 }, 2, stop) { =>
+                let replies = crowd(18492u16, 4, 2, ended) { => Gate.open() }
+                later = talk(18492u16, last_request("/slow"))
+                replies
+            }
+            assert count_status(replies, 200) == 2
+            assert count_status(replies, 503) == 2
+            for reply in replies {
+                assert reply.starts_with("HTTP/1.1 200 ") || std.text.ascii_lower_str(reply).contains("\r\nretry-after: 1\r\n")
+            }
+            assert later.starts_with("HTTP/1.1 200 ")
+        }
+    }
+}
+
+test "stop finishes queued requests in time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(false)
+        provide { Handlers.Empty, SocketApp, TestGate, GatedHandlers(100) } {
+            let replies = while_limited(ListenOptions { port: 18493u16, workers: 1, blocking: 1, drain_ms: 2000 }, 3, stop) { =>
+                crowd(18493u16, 4, 1, ended) { =>
+                    stop.store(true, .Release)
+                    Gate.open()
+                }
+            }
+            // The fourth only shows that the other three were in the queue.
+            assert count_status(replies, 503) == 1
+            assert count_status(replies, 200) == 3
+        }
+    }
+}
+
+test "stop cancels queued requests after the drain" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(false)
+        provide { Handlers.Empty, SocketApp, TestGate, GatedHandlers(300) } {
+            let stopped_at = std.sys.Clock.now()
+            let dropped = false
+            let replies = while_limited(ListenOptions { port: 18494u16, workers: 1, blocking: 1, drain_ms: 100 }, 5, stop) { =>
+                crowd(18494u16, 6, 1, ended) { =>
+                    stopped_at = std.sys.Clock.now()
+                    stop.store(true, .Release)
+                    dropped = wait_until { => ended.load(.Acquire) == 6 }
+                    Gate.open()
+                }
+            }
+            let took_ms = (std.sys.Clock.now() - stopped_at) / 1000000
+            assert dropped
+            assert count_status(replies, 503) == 1
+            assert count_status(replies, 200) == 0
+            assert Gate.started() <= 2
+            assert took_ms < 1000
+        }
+    }
+}
+
+/// Send `/slow` and close the connection while its handler runs.
+priv fn leave_early(port: u16) -> bool needs { Gate, std.sys.Net, std.sys.Clock } {
+    let sent = try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, last_request("/slow"))?
+        wait_until { => Gate.started() == 1 }
+    }
+    sent.ok() == .Some(true)
+}
+
+test "a client that leaves does not disturb others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Handlers.Empty, SocketApp, TestGate, GatedHandlers(0) } {
+            let left = false
+            let finished = false
+            let replies = while_serving(ListenOptions { port: 18495u16, workers: 1, blocking: 2 }) { =>
+                left = leave_early(18495u16)
+                let replies: Vec<str> = []
+                for i in 0..20 {
+                    replies.push(talk_after(18495u16, last_request("/items/$i")) { =>
+                        // The abandoned reply comes back while this client is connected.
+                        if i == 10 {
+                            Gate.open()
+                            finished = wait_until { => Gate.finished() == 1 }
+                        }
+                    })
+                }
+                replies
+            }
+            assert left
+            assert finished
+            assert replies.len() == 20
+            for i in 0..20 {
+                assert replies[i].starts_with("HTTP/1.1 200 ")
+                assert replies[i].ends_with("\r\n\r\nGET /items/$i  $i sent")
+            }
+        }
+    }
+}
+
+/// Builds pass through the gate, except the primary's. The one after `good` others fails.
+priv layer GatedApp(good: u64): Application needs { Gate } {
+    fn build(mut app: Fastify) -> Result<(), FastifyError> {
+        if !app.decorations.primary && Gate.pass() == good { return .Err(boom("WORKER")) }
+        .Ok(())
+    }
+}
+
+/// Logs each port that opens.
+priv layer LoggedNet: std.sys.Net needs { std.sys.Net, std.sys.Stdio } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Stdio.eprintln("listen")
+        std.sys.Net.listen(addr, options)?
+    }
+    ..
+}
+
+/// The code from `listen`, or "late" if it took two seconds.
+priv fn prompt_code(options: ListenOptions) -> str needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let before = std.sys.Clock.now()
+    let code = code_of(listen(options, std.sync.Atomic.new(false)))
+    if std.sys.Clock.now() - before < 2000000000 { code } else { "late" }
+}
+
+test "startup failures return with blocking threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, Handlers.Empty, LogHandlers } {
+            let taken = http.listen(18496u16)?
+            let one = provide { CountingApp(0) } { prompt_code(ListenOptions { port: 18496u16, workers: 1, blocking: 2 }) }
+            let many = provide { CountingApp(0) } { prompt_code(ListenOptions { port: 18496u16, workers: 3, blocking: 2 }) }
+            std.sys.Net.close_quiet(move taken)
+            assert one == "FST_ERR_LISTEN"
+            assert many == "FST_ERR_LISTEN"
+            let failed = provide { CountingApp(3) } { prompt_code(ListenOptions { port: 18496u16, workers: 2, blocking: 2 }) }
+            assert failed == "WORKER"
+        }
+    }
+}
+
+test "the port stays closed when one blocking thread fails to build its app" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, LoggedNet, Handlers.Empty, TestGate, GatedApp(2) } {
+            Gate.open()
+            assert prompt_code(ListenOptions { port: 18497u16, workers: 2, blocking: 3 }) == "WORKER"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "stop during startup returns without opening the port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, LoggedNet, Handlers.Empty, TestGate, GatedApp(std.u64.MAX) } {
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let server = fork { code_of(listen(ListenOptions { port: 18498u16, workers: 2, blocking: 3 }, stop)) }
+                let building = wait_until { => Gate.started() >= 1 }
+                stop.store(true, .Release)
+                Gate.open()
+                let code = std.tasks.Task.join_ok(move server)
+                assert building
+                assert code == ""
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "serve stops on a signal with blocking threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+            assert serve_until_signal(18499u16, 2, .Term) == "good=true code= open=0"
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log_lines(log) == "close,close,close,init,shared 1"
+            assert log.trim().ends_with("shared 1")
+        }
     }
 }

@@ -13,25 +13,35 @@ priv linear struct Work {
     req: http.Request
 }
 
-/// The counterpart of `run_workers`: `count` connection loops and `options.blocking` threads.
-priv fn run_blocking(options: ListenOptions, count: u64, view: SharedView, stop: std.sync.Atomic<bool>) -> Option<FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The counterpart of `run_workers`: `count` connection loops, each with at most `limit`
+/// unfinished requests, and `options.blocking` threads.
+priv fn run_blocking(options: ListenOptions, count: u64, limit: u64, view: SharedView, stop: std.sync.Atomic<bool>) -> Option<FastifyError> needs { Application, Handlers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let first: Option<FastifyError> = .None
     // Room for all that the loops accept, so sending never finds it full.
-    let work = std.sync.Channel.new<Work>(count * MAX_UNFINISHED)
+    let work = std.sync.Channel.new<Work>(count * limit)
+    // One message per thread once its app is built, with the error if that failed.
+    let builds = std.sync.Channel.new<Option<FastifyError>>(options.blocking)
+    let cancelled = std.sync.Atomic.new(false)
     scope {
         let threads = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
         for _ in 0..options.blocking {
-            threads.push_linear(fork { run_blocking_thread(view, work, stop) })
+            threads.push_linear(fork { run_blocking_thread(view, builds, work, cancelled, stop) })
         }
-        let loops = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
-        for _ in 0..count {
-            loops.push_linear(fork { run_loop(options, count, work, MAX_UNFINISHED, stop) })
+        // Only now open the port, so that a failed build leaves no client waiting.
+        wait_for_apps(builds, options.blocking, stop, mut first)
+        if first.is_none() && !stop.load(.Acquire) {
+            let loops = Vec.new_linear<std.tasks.Task<Result<(), FastifyError>, std.tasks.NoError>>()
+            for _ in 0..count {
+                loops.push_linear(fork { run_loop(options, count, work, limit, stop) })
+            }
+            join_all(move loops, mut first)
         }
-        join_all(move loops, mut first)
-        // Nothing sends any more. Threads end once the channel is empty.
+        // Nothing sends any more, and no client waits for what is still queued.
+        cancelled.store(true, .Release)
         std.sync.Channel.close(work)
         join_all(move threads, mut first)
     }
+    std.sync.Channel.release(move builds)
     // Left over only if no thread was there to take it.
     std.sync.Channel.close_drain(move work) { move item =>
         let _ = cancel_work(move item)
@@ -39,21 +49,45 @@ priv fn run_blocking(options: ListenOptions, count: u64, view: SharedView, stop:
     first
 }
 
-/// Build an app and answer requests with it until the channel closes.
-priv fn run_blocking_thread(view: SharedView, work: std.sync.Channel<Work>, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers } {
+/// Wait until `count` threads have built their apps, and keep the first error in `first`.
+/// Sets `stop` if the caller's scope is cancelled.
+priv fn wait_for_apps(builds: std.sync.Channel<Option<FastifyError>>, count: u64, stop: std.sync.Atomic<bool>, mut first: Option<FastifyError>) {
+    for _ in 0..count {
+        let next: Result<Option<FastifyError>, std.sync.ChannelClosed> = try std.sync.Channel.recv(builds)
+        match move next {
+            .Ok(built) => { if first.is_none() { first = move built } }
+            .Err(_) => {
+                stop.store(true, .Release)
+                return
+            }
+        }
+    }
+}
+
+/// Build an app, report to `builds`, and answer requests until the channel closes.
+priv fn run_blocking_thread(view: SharedView, builds: std.sync.Channel<Option<FastifyError>>, work: std.sync.Channel<Work>, cancelled: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>) -> Result<(), FastifyError> needs { Application, Handlers } {
     let app = app_with(decorations_worker(view))
     let built = Application.build(mut app)
-    if built.is_ok() { answer_work(app, work) } else { stop.store(true, .Release) }
+    // There is room for one message per thread.
+    let _ = std.sync.Channel.try_send(builds, built.clone().err())
+    if built.is_ok() { answer_work(app, work, cancelled) }
+    // Without this thread, requests could wait forever.
+    stop.store(true, .Release)
     let closed = Fastify.close(move app)
     if built.is_err() { built } else { closed }
 }
 
-priv fn answer_work(app: Fastify, work: std.sync.Channel<Work>) needs { Handlers } {
+/// Answer requests until the channel closes. Once `cancelled`, give up on them instead.
+priv fn answer_work(app: Fastify, work: std.sync.Channel<Work>, cancelled: std.sync.Atomic<bool>) needs { Handlers } {
     while true {
         let next: Result<Work, std.sync.ChannelClosed> = try std.sync.Channel.recv(work)
         match move next {
             .Err(_) => { return }
             .Ok(item) => {
+                if cancelled.load(.Acquire) {
+                    let _ = cancel_work(move item)
+                    continue
+                }
                 let Work { job, req } = move item
                 // Fails only if the loop has ended, and the connection with it.
                 let _ = http.OffloadJob.complete(move job, .Reply(answer(app, req)))
