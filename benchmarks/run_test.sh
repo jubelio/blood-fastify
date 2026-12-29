@@ -2,6 +2,11 @@
 # Tests run.sh against real containers. Takes about two minutes once the images are built.
 # `clean` is tested last, so this removes the benchmark's images.
 set -uo pipefail
+# A shell starts `&` jobs with Ctrl-C ignored, and bash cannot undo that for itself or for
+# the scripts it runs. Restore it, so that the Ctrl-C tests also work in the background.
+if [ -z "${SIGINT_RESTORED:-}" ]; then
+  SIGINT_RESTORED=1 exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die "exec: $!"' "$0" "$@"
+fi
 # Job control gives each background run its own process group, as a terminal would.
 set -m
 cd "$(dirname "$0")"
@@ -42,6 +47,21 @@ for args in --unknown "--quick --save"; do
   expect_status usage $? 2
   grep -q usage: "$logs/usage.err" || fail usage "no usage for: $args"
 done
+
+# Ctrl-C during a build, with a stand-in `docker` that handles Ctrl-C itself and exits normally.
+mkdir "$logs/bin"
+cat > "$logs/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+[ "$*" = "compose build" ] || exit 0
+trap 'exit 0' INT
+echo measuring >&2
+for _ in $(seq 50); do sleep 0.1; done
+FAKE
+chmod +x "$logs/bin/docker"
+PATH="$logs/bin:$PATH" ./run.sh --quick > "$logs/build_interrupt.out" 2> "$logs/build_interrupt.err" & build_interrupt=$!
+until_measuring build_interrupt $build_interrupt
+kill -INT -- "-$build_interrupt"
+wait $build_interrupt; expect_status build_interrupt $? 130
 
 # Build once, so that the parallel runs below only use the cache.
 docker compose build > "$logs/build" 2>&1 || { tail -n 20 "$logs/build"; exit 1; }
