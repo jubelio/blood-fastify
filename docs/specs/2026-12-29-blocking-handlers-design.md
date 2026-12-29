@@ -26,7 +26,7 @@ blood_fastify.serve(ListenOptions { port: 3000u16, workers: 4, blocking: 64 })
 - **Replies** match those of `blocking: 0`, for every method and path, except as listed under Limits.
 - **Busy:** when every thread is busy, requests queue in arrival order. Each worker admits up to 1,024 unfinished requests, running or queued. Beyond that a client gets a 503 with `Retry-After: 1`.
 - **Shutdown:** after `stop`, running and queued requests get `drain_ms`. Then connections drop and queued requests are cancelled without running. `listen` returns once running handlers finish.
-- **Errors from `listen`:** `FST_ERR_LISTEN` when `workers + blocking + 2` exceeds the thread limit; the app's own error when it fails to build on a blocking thread, after stopping the other threads.
+- **Errors from `listen`:** `FST_ERR_LISTEN` when `workers + blocking + 2` exceeds the thread limit; the app's own error when it fails to build on a blocking thread, after stopping the other threads. The port opens only once every blocking thread has built its app, so a failed build never leaves a client waiting.
 
 ## Approaches
 
