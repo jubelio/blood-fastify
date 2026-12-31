@@ -34,10 +34,10 @@ There is no tagged release yet.
         }
     ]
     grants: [
-        Grant { via: ["blood_fastify", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["blood_fastify", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["blood_fastify", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["blood_fastify", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["blood_fastify", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["blood_fastify", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["blood_fastify", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["blood_fastify", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 ```
 

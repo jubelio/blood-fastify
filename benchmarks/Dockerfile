@@ -3,15 +3,15 @@
 
 FROM debian:trixie-slim AS blood-toolchain
 ARG TARGETARCH
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.28
 # `blood build` links with Clang 16 or later.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
  && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) arch=x86_64; sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
-      arm64) arch=arm64; sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+      amd64) arch=x86_64; sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \
+      arm64) arch=arm64; sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
       *) echo "Blood has no Linux build for $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${arch}.tar.gz"; \
