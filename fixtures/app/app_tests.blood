@@ -72,7 +72,7 @@ priv fn fetch(port: u16) -> bool needs { http.Client, std.tasks.Tasks } {
 test "the same app serves with four workers" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-        provide { blood_fastify.Handlers.Empty, pg.Db.Live, pg.PgHandlers, AppHandlers, App, http.LiteralLookup, http.ClientFetch(local) } {
+        provide { blood_fastify.Handlers.Empty, pg.Db.Live, pg.PgHandlers, AppHandlers, App, tls.Disabled, http.LiteralLookup, http.ClientFetch(local) } {
             let stop = std.sync.Atomic.new(false)
             let options = blood_fastify.ListenOptions { port: 18476u16, workers: 4, drain_ms: 200 }
             scope {
